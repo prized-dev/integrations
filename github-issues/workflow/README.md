@@ -36,9 +36,16 @@ The box (`prized ssh BOX`):
 4. A deploy key with write access for the repo (`ssh-keygen` on the box, add the .pub under Settings > Deploy keys), and the repo cloned into `~/code/REPO` with it.
 5. A git identity: `git config --global user.name ...` and `user.email ...`.
 
+The agent runs one-shot (`claude -p`) by default and exits when it has pushed: an open interactive
+session kept the box awake past its auto-pause in testing. Set `AGENT_ARGS` for another agent or mode.
+Several labels at once are fine: each issue gets its own task; the box-side `git fetch` is serialized
+with `flock` because two at once raced on the same ref.
+
 ## Tested
 
-Checked 2026-12-04 on a Nano box in Prized's own workspace with a scratch repository: five issues, each
-labeled while the box was paused, each a pull request 72 to 92 seconds after the label (wake included).
-The GitHub-side sign-in step was not run there: an API key can only be made on the dashboard, so the
-job's last step was run by hand with the same script.
+Checked 2026-12-04 on a Nano box in Prized's own workspace with a scratch repository, every issue labeled
+while the box was paused: label to pull request in 71 to 109 seconds, wake included, three labels at
+once included. A fresh reviewer judged 5 of 5 pull requests mergeable as they stood with this version
+(1 of 5 with the first version, whose agents also fixed an unrelated failing test). The GitHub-side
+sign-in step was not run: an API key can only be made on the dashboard, so the job's last step was run
+by hand with the same script and CLI.

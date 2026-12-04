@@ -25,7 +25,10 @@ jobs:
       - name: Sign in with the box's key
         env:
           PRIZED_TOKEN: ${{ secrets.PRIZED_TOKEN }}
-        run: printf '%s' "$PRIZED_TOKEN" | prized login --token-stdin
+          BOX: ${{ vars.PRIZED_BOX }}
+        run: |
+          printf '%s' "$PRIZED_TOKEN" | prized login --token-stdin
+          prized init --box "$BOX" --no-daemon --non-interactive
       - name: Wake the box and start the agent on the issue
         env:
           GH_TOKEN: ${{ github.token }}
