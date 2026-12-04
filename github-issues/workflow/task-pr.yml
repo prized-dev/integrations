@@ -1,0 +1,36 @@
+# When the agent on the box pushes a task/issue-N branch, open its pull request (once).
+# The box holds only a deploy key for this repo, so it can push but not call GitHub's API;
+# this job's own token opens the pull request.
+name: task pull request
+on:
+  push:
+    branches: ["task/issue-*"]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+jobs:
+  open:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          N="${BRANCH#task/issue-}"
+          if [ -n "$(gh pr list -R "$REPO" --head "$BRANCH" --state all --json number -q '.[].number')" ]; then
+            echo "a pull request for $BRANCH exists"; exit 0
+          fi
+          TITLE=$(gh issue view "$N" -R "$REPO" --json title -q .title)
+          BODY=$(mktemp)
+          {
+            echo "Closes #$N"
+            echo
+            gh api "repos/$REPO/compare/main...$BRANCH" --jq '.commits[].commit.message'
+            echo
+            echo "---"
+            echo "Written by the coding agent on the team's Prized box (\`prized task\` issue-$N)."
+          } > "$BODY"
+          gh pr create -R "$REPO" --head "$BRANCH" --base main --title "$TITLE (#$N)" --body-file "$BODY"

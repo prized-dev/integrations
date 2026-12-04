@@ -1,0 +1,5 @@
+#!/bin/bash
+# Run by `prized task new` in each new worktree before the agent starts: the task's own virtualenv.
+set -e
+python3 -m venv .venv
+.venv/bin/pip install -q -r requirements.txt -e .

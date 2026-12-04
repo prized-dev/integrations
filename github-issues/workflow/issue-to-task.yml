@@ -1,0 +1,35 @@
+# Label an issue "agent": wake the team's Prized box and start its coding agent on the issue as a
+# `prized task` (its own git worktree and branch task/issue-N). The agent pushes the branch when the
+# tests pass; task-pr.yml then opens the pull request. The box pauses itself when it goes idle.
+#
+# Needs: repository variable PRIZED_BOX (the box's name) and secret PRIZED_TOKEN (a Prized API key
+# limited to Boxes: Write on that one box). Only people with write access can add a label.
+name: issue to task
+on:
+  issues:
+    types: [labeled]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  start:
+    if: github.event.label.name == 'agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - name: Install the Prized CLI
+        run: curl -fsSL https://prized.dev/install.sh | sh
+      - name: Sign in with the box's key
+        env:
+          PRIZED_TOKEN: ${{ secrets.PRIZED_TOKEN }}
+        run: printf '%s' "$PRIZED_TOKEN" | prized login --token-stdin
+      - name: Wake the box and start the agent on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOX: ${{ vars.PRIZED_BOX }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: bash .github/scripts/issue-to-task.sh
