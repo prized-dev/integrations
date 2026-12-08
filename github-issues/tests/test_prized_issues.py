@@ -507,6 +507,31 @@ class FollowupTest(Box):
         sh("git", "-C", str(other), "-c", "user.name=h", "-c", "user.email=h@e", "commit", "-qm", "human")
         sh("git", "-C", str(other), "push", "-q", "origin", branch)
 
+    def test_codex_asked_twice_on_someone_elses_push_still_doesnt_run(self):
+        # The first comment is refused (Codex has no edits-only mode); the box has already moved onto the
+        # other commits by then, so the second comment must not find the branch "matching" and run in full auto.
+        self.watch("--agent", "codex")
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr = self.run_of(n)["pr"]
+        # A Codex follow-up resumes its own thread (the thread id is read from the log).
+        self.fake.comment(pr, "/prized more", author="owner")
+        self.poll()
+        self.assertEqual(self.calls()[1]["argv"][-3:], ["resume", "sess-1", "-"])
+        self.push_as_someone_else("prized/issue-1")
+        for text in ("/prized next", "/prized next"):
+            self.fake.comment(pr, text, author="owner")
+            self.poll()
+            self.assertEqual(len(self.calls()), 2, "no Codex turn on top of someone else's commits")
+            self.assertIn("edits only", self.fake.bot_comments(pr)[-1])
+        # The way out the refusal names works with the pull request still open.
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.run_of(n)["branch"], "prized/issue-1-2")
+
     def test_claude_asked_twice_on_someone_elses_push_stays_edits_only_until_a_push(self):
         # The edits-only turn changes nothing, so nothing is held; the next turn must still be edits only.
         self.watch()

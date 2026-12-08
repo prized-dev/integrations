@@ -513,6 +513,9 @@ def run_agent(agent: str, trusted: bool, session: str, prompt: str, wt: Path, lo
         f.write(
             f"\n== {now()} {agent} ({'auto' if trusted else 'edits only'}){' resume' if session else ''}\n".encode()
         )
+        # Out of Python's buffer before the agent appends to the same file, or `start` lands inside the agent's
+        # first line and Codex's thread id (only on that line) is lost.
+        f.flush()
         start = f.tell()
         try:
             p = subprocess.Popen(
