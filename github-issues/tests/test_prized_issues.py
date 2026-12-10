@@ -499,6 +499,126 @@ class FollowupTest(Box):
         self.assertEqual(len(self.calls()), 4)
         self.assertEqual(self.run_of(n)["branch"], "prized/issue-1-2")
 
+    def push_as_someone_else(self, branch: str, name: str = "human.txt"):
+        other = self.tmp / f"other-{name}"
+        sh("git", "clone", "-q", "-b", branch, str(self.bare), str(other))
+        (other / name).write_text("by hand\n")
+        sh("git", "-C", str(other), "add", "-A")
+        sh("git", "-C", str(other), "-c", "user.name=h", "-c", "user.email=h@e", "commit", "-qm", "human")
+        sh("git", "-C", str(other), "push", "-q", "origin", branch)
+
+    def test_codex_asked_twice_on_someone_elses_push_still_doesnt_run(self):
+        # The first comment is refused (Codex has no edits-only mode); the box has already moved onto the
+        # other commits by then, so the second comment must not find the branch "matching" and run in full auto.
+        self.watch("--agent", "codex")
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr = self.run_of(n)["pr"]
+        # A Codex follow-up resumes its own thread (the thread id is read from the log).
+        self.fake.comment(pr, "/prized more", author="owner")
+        self.poll()
+        self.assertEqual(self.calls()[1]["argv"][-3:], ["resume", "sess-1", "-"])
+        self.push_as_someone_else("prized/issue-1")
+        for text in ("/prized next", "/prized next"):
+            self.fake.comment(pr, text, author="owner")
+            self.poll()
+            self.assertEqual(len(self.calls()), 2, "no Codex turn on top of someone else's commits")
+            self.assertIn("edits only", self.fake.bot_comments(pr)[-1])
+        # The way out the refusal names works with the pull request still open.
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.run_of(n)["branch"], "prized/issue-1-2")
+
+    def test_claude_asked_twice_on_someone_elses_push_stays_edits_only_until_a_push(self):
+        # The edits-only turn changes nothing, so nothing is held; the next turn must still be edits only.
+        self.watch()
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {}, {"write": {"more.txt": "2\n"}})
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr = self.run_of(n)["pr"]
+        self.push_as_someone_else("prized/issue-1")
+        self.fake.comment(pr, "/prized look", author="owner")
+        self.poll()
+        self.assertIn("--restricted", self.calls()[1]["argv"])
+        self.assertNotEqual(self.run_of(n)["status"], "held", "nothing changed, so nothing is held")
+        self.fake.comment(pr, "/prized look again", author="owner")
+        self.poll()
+        call = self.calls()[2]
+        self.assertIn("--restricted", call["argv"])
+        self.assertNotIn("--dangerously-skip-permissions", call["argv"])
+        self.assertEqual(self.run_of(n)["status"], "held")
+        held = self.fake.bot_comments(pr)[-1]
+        self.assertIn("more.txt", held)
+        self.assertIn("human.txt", held, "the member is shown the other commits that pushing would vouch for")
+        # Once a member has pushed the held change, full permissions come back (as the README says).
+        self.fake.comment(pr, "/prized push", author="owner")
+        self.poll()
+        self.assertEqual(self.remote_file("prized/issue-1", "more.txt"), "2\n")
+        self.fake.comment(pr, "/prized and one more", author="owner")
+        self.poll()
+        self.assertIn("--dangerously-skip-permissions", self.calls()[3]["argv"])
+
+    def test_a_failed_turn_and_a_second_outside_push_keep_it_edits_only(self):
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {"exit": 1}, {"write": {"more.txt": "2\n"}})
+        self.watch()
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr = self.run_of(n)["pr"]
+        box_push = self.remote("prized/issue-1")
+        self.push_as_someone_else("prized/issue-1", "human.txt")
+        self.fake.comment(pr, "/prized look", author="owner")
+        self.poll()
+        self.assertIn("--restricted", self.calls()[1]["argv"])
+        self.assertIn("exited 1", self.fake.bot_comments(pr)[-1])
+        self.push_as_someone_else("prized/issue-1", "human2.txt")
+        self.fake.comment(pr, "/prized look again", author="owner")
+        self.poll()
+        self.assertIn("--restricted", self.calls()[2]["argv"])
+        self.assertEqual(self.run_of(n)["outside_from"], box_push, "from the box's own last push, not the newer one")
+        held = self.fake.bot_comments(pr)[-1]
+        for name in ("human.txt", "human2.txt", "more.txt"):
+            self.assertIn(name, held)
+        self.assertIn(box_push[:12], held)
+
+    def test_a_poll_killed_mid_update_still_counts_the_other_commits(self):
+        self.watch()
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        rec = self.run_of(n)
+        self.push_as_someone_else("prized/issue-1")
+        # The box moved onto the other commits, then died before saving anything about it.
+        wt = rec["worktree"]
+        sh("git", "-C", wt, "fetch", "-q", str(self.bare), "prized/issue-1")
+        sh("git", "-C", wt, "merge", "-q", "--ff-only", "FETCH_HEAD")
+        self.fake.comment(rec["pr"], "/prized next", author="owner")
+        self.poll()
+        self.assertIn("--restricted", self.calls()[1]["argv"])
+        self.assertEqual(self.run_of(n)["outside_from"], rec["pushed"])
+
+    def test_relabel_starts_fresh_while_on_someone_elses_commits(self):
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {})
+        self.watch()
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr = self.run_of(n)["pr"]
+        self.push_as_someone_else("prized/issue-1")
+        self.fake.comment(pr, "/prized look", author="owner")
+        self.poll()
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        self.assertEqual(len(self.calls()), 3, "the way out the comments name works with the pull request open")
+        self.assertEqual(self.run_of(n)["branch"], "prized/issue-1-2")
+        self.assertIn("--dangerously-skip-permissions", self.calls()[2]["argv"])
+        self.assertFalse(self.run_of(n).get("outside_from"))
+
     def test_an_untrusted_session_stays_edits_only(self):
         self.watch()
         n = self.fake.open_issue("Bug", "b", author="outsider")
