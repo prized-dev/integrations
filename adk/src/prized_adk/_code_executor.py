@@ -292,7 +292,10 @@ def _collect_outputs(sandbox: Sandbox, marker: str) -> list[File]:
       timeout=30,
   )
   files: list[File] = []
-  for line in sorted(listing.stdout.splitlines()):
+  # Order by file name, so the cap keeps the same files whatever their sizes.
+  for line in sorted(
+      listing.stdout.splitlines(), key=lambda line: line.partition("\t")[2]
+  ):
     size_text, _, name = line.partition("\t")
     if not name or not size_text.isdigit():
       continue
