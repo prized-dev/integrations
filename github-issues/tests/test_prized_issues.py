@@ -830,12 +830,12 @@ class SetupTest(Box):
         folder.chmod(0o555)
         (self.tmp / "site").mkdir()
         (self.tmp / "site" / "sitecustomize.py").write_text(
-            "import os\nreal = os.chmod\n"
+            "import functools, os\nreal = os.chmod\n"  # Python 3.10's pathlib would call a plain function as a method
             "def chmod(path, *a, **k):\n"
             f"    if os.fspath(path) == {str(folder)!r}:\n"
             "        raise PermissionError(1, 'Operation not permitted', os.fspath(path))\n"
             "    return real(path, *a, **k)\n"
-            "os.chmod = chmod\n"
+            "os.chmod = functools.partial(chmod)\n"
         )
         self.env["PYTHONPATH"] = str(self.tmp / "site")
 
@@ -844,12 +844,12 @@ class SetupTest(Box):
         wt.chmod(mode)
         (self.tmp / "site").mkdir(exist_ok=True)
         (self.tmp / "site" / "sitecustomize.py").write_text(
-            "import os\nreal, me = os.chmod, os.getuid()\nos.getuid = lambda: me + 1\n"
+            "import functools, os\nreal, me = os.chmod, os.getuid()\nos.getuid = lambda: me + 1\n"
             "def chmod(path, *a, **k):\n"
             f"    if os.fspath(path) == {str(wt)!r}:\n"
             "        raise PermissionError(1, 'Operation not permitted', os.fspath(path))\n"
             "    return real(path, *a, **k)\n"
-            "os.chmod = chmod\n"
+            "os.chmod = functools.partial(chmod)\n"
         )
         self.env.update(PYTHONPATH=str(self.tmp / "site"), GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
 
@@ -1014,18 +1014,18 @@ class SetupTest(Box):
         theirs.chmod(0o1777)
         site = self.tmp / "site" / "sitecustomize.py"
         site.write_text(
-            "import os\nme, stat = os.getuid() + 1, os.stat\nos.getuid = lambda: me\n"
+            "import functools, os\nme, stat = os.getuid() + 1, os.stat\nos.getuid = lambda: me\n"
             "def mine(path, *a, **k):\n"
             "    st = stat(path, *a, **k)\n"
             f"    ours = not isinstance(path, int) and os.fspath(path) == {str(wt)!r}\n"
             "    return os.stat_result((*st[:4], me, *st[5:])) if ours else st\n"
-            "os.stat = mine\n"
+            "os.stat = functools.partial(mine)\n"
             "def keep(real):\n"
             "    def f(path, *a, **k):\n"
             "        if os.fspath(path).endswith('/db/data') and '.moved' not in os.fspath(path):\n"
             "            raise PermissionError(1, 'Operation not permitted', os.fspath(path))\n"
             "        return real(path, *a, **k)\n"
-            "    return f\n"
+            "    return functools.partial(f)\n"
             "os.rename, os.unlink = keep(os.rename), keep(os.unlink)\n"
         )
         for _ in range(2):
