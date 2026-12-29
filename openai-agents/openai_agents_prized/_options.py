@@ -90,7 +90,7 @@ class PrizedSandboxClientOptions(BaseSandboxClientOptions):
         """Create options.
 
         Args:
-            template: The template to boot (`prized-base-v1`, `prized-agent-v1`).
+            template: The template to boot (`prized-base-v1`, `prized-agent-v2`).
             vcpu: vCPUs; the template's default when `None`.
             memory_mb: Memory in MiB; the template's default when `None`.
             disk_gb: Disk in GiB; the template's default when `None`.

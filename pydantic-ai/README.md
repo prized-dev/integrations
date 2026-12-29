@@ -40,7 +40,7 @@ Passing `message_history=result.all_messages()` continues in it too. Delete it w
 - A deleted or expired sandbox raises `WorkspaceUnavailableError`, also while a command runs in it. Pass `workspace='new'` to start over.
 - `PrizedSandboxBackend` is the `WorkspaceBackend` itself, for use without the capability.
 
-Options on `PrizedSandbox`: `template` (`prized-base-v1`, or `prized-agent-v1` with Claude Code and Codex), `vcpu`, `memory_mb`, `disk_gb`, `working_dir`, `env`, `labels`, the three timers, `api_key`, `base_url`.
+Options on `PrizedSandbox`: `template` (`prized-base-v1`, or `prized-agent-v2` with Claude Code and Codex), `vcpu`, `memory_mb`, `disk_gb`, `working_dir`, `env`, `labels`, the three timers, `api_key`, `base_url`.
 
 ## Limits
 

@@ -46,7 +46,7 @@ inspect eval arithmetic.py --model openai/gpt-6.1-sol
 
 | Field | Default | Meaning |
 |---|---|---|
-| `template` | `prized-base-v1` | `prized-base-v1` (Ubuntu 24.04 with Python, Node and git) or `prized-agent-v1` (adds Claude Code and Codex). |
+| `template` | `prized-base-v1` | `prized-base-v1` (Ubuntu 24.04 with Python, Node and git) or `prized-agent-v2` (adds Claude Code and Codex). |
 | `vcpu`, `memory_gb`, `disk_gb` | template's | Shape of each sample's sandbox. |
 | `env` | none | Variables for every command. |
 | `labels` | none | Extra labels; every sandbox also carries `created-by=inspect-prized`. |

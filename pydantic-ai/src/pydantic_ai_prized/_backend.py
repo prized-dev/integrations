@@ -230,7 +230,7 @@ class PrizedSandboxBackend(WorkspaceBackend, SupportsCommands):
     Args:
         ref: Identity of an existing sandbox to attach to on first use.
         template: Template a new sandbox starts from (`prized-base-v1`: Ubuntu 24.04 with Python, Node and git;
-            `prized-agent-v1` adds Claude Code and Codex).
+            `prized-agent-v2` adds Claude Code and Codex).
         vcpu, memory_mb, disk_gb: Shape of a new sandbox; the template's defaults when `None`.
         working_dir: Absolute directory commands start in; `/home/prized/work` when `None`. Created on a new sandbox.
         env: Environment variables every command gets; a command's own `env` is layered on top. Also set

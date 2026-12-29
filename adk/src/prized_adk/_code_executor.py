@@ -87,7 +87,7 @@ class PrizedCodeExecutor(BaseCodeExecutor):
   """
 
   template: str = "prized-base-v1"
-  """``prized-base-v1`` (Python 3.12, Node and git) or ``prized-agent-v1``."""
+  """``prized-base-v1`` (Python 3.12, Node and git) or ``prized-agent-v2``."""
 
   sandbox_id: Optional[str] = None
   """Run in this existing sandbox instead of creating one. It is kept."""

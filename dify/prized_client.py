@@ -37,7 +37,7 @@ LABEL_KEY = "integration"
 LABEL_VALUE = "dify"
 HOME = "/home/prized"
 WORKDIR = "/home/prized/work"
-TEMPLATES = ("prized-base-v1", "prized-agent-v1")
+TEMPLATES = ("prized-base-v1", "prized-agent-v2", "prized-agent-v1")
 
 # What a tool hands back to Dify. The API keeps 4 MiB per output stream; an
 # agent's context and a workflow variable want far less.

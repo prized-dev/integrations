@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
+import yaml
 from conftest import KEY, StubFile, invoke, outputs, tool
 
 import plugin_tool
@@ -53,6 +55,15 @@ def test_create_rejects_bad_input_before_any_request(fake, params):
     with pytest.raises(plugin_tool.ToolError):
         invoke(tool("create_sandbox"), params)
     assert fake.requests == []
+
+
+def test_create_starts_from_every_template_the_form_offers(fake):
+    form = yaml.safe_load((Path(plugin_tool.__file__).parent / "tools" / "create_sandbox.yaml").read_text())
+    options = next(p["options"] for p in form["parameters"] if p["name"] == "template")
+    assert {o["value"] for o in options} >= {"prized-agent-v2", "prized-agent-v1"}
+    for option in options:
+        invoke(tool("create_sandbox"), {"template": option["value"]})
+        assert json.loads(fake.requests[-1].content)["template"] == option["value"]
 
 
 def test_create_polls_until_running(fake):

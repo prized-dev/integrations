@@ -83,7 +83,7 @@ const ERRORS: Record<string, FileOperationError> = {
 export interface PrizedSandboxOptions {
   /** Attach to an existing sandbox instead of creating one (a paused one resumes on first use). */
   sandboxId?: string;
-  /** `prized-base-v1` (Ubuntu 24.04, Python, Node, git) or `prized-agent-v1` (adds Claude Code and Codex). */
+  /** `prized-base-v1` (Ubuntu 24.04, Python, Node, git) or `prized-agent-v2` (adds Claude Code and Codex). */
   template?: string;
   /** Shape of a new sandbox; template defaults when unset. */
   resources?: { vcpu?: number; memoryGb?: number; diskGb?: number };

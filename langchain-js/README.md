@@ -46,7 +46,7 @@ Keep a sandbox between sessions: create it with `PrizedSandbox.create()`, keep `
 | Option | Default | Meaning |
 |---|---|---|
 | `sandboxId` | none | Attach to an existing sandbox. |
-| `template` | `prized-base-v1` | `prized-base-v1` (Ubuntu 24.04, Python, Node, git) or `prized-agent-v1` (adds Claude Code and Codex). |
+| `template` | `prized-base-v1` | `prized-base-v1` (Ubuntu 24.04, Python, Node, git) or `prized-agent-v2` (adds Claude Code and Codex). |
 | `resources` | template's | `{ vcpu, memoryGb, diskGb }` for a new sandbox. |
 | `envVars`, `labels` | none | Variables for every command; labels to find the sandbox later (`created-by=prized-langchain` is always added). |
 | `autoPauseMin` | `10` | Idle minutes before a new sandbox pauses itself; `0` turns it off. |

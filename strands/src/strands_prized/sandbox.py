@@ -127,7 +127,7 @@ class PrizedSandbox(Sandbox):
 
         Args:
             sandbox_id: An existing sandbox (``sbx_...``) to use instead of creating one.
-            template: ``prized-base-v1`` (the default) or ``prized-agent-v1`` (adds Claude
+            template: ``prized-base-v1`` (the default) or ``prized-agent-v2`` (adds Claude
                 Code and Codex).
             vcpu: vCPUs for a new sandbox. Defaults to the template's.
             memory_gb: Memory for a new sandbox, in GB. Defaults to the template's.

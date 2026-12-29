@@ -16,14 +16,17 @@ parameters:
   label:
     en_US: Template
   human_description:
-    en_US: 'prized-base-v1: Ubuntu 24.04, Python 3, Node.js 22, git, build tools. prized-agent-v1: the
-      same plus Claude Code and Codex CLIs.'
+    en_US: 'prized-base-v1: Ubuntu 24.04, Python 3, Node.js 22, git, build tools. prized-agent-v2: the
+      same plus Claude Code and Codex CLIs. prized-agent-v1: the same with an older Claude Code.'
   form: form
   default: prized-base-v1
   options:
   - value: prized-base-v1
     label:
       en_US: prized-base-v1
+  - value: prized-agent-v2
+    label:
+      en_US: prized-agent-v2
   - value: prized-agent-v1
     label:
       en_US: prized-agent-v1
