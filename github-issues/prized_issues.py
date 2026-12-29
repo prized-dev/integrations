@@ -24,6 +24,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import getpass
+import http.client
 import json
 import os
 import re
@@ -320,6 +321,11 @@ def clone_dir(full: str) -> Path:
     return STATE_DIR / "repos" / repo_key(full)
 
 
+def origin_sha(cwd: Path, branch: str) -> str:
+    """The commit of the branch as last fetched. By show-ref, which takes the exact name and never guesses."""
+    return git(cwd, "show-ref", "--verify", "--hash", f"refs/remotes/origin/{branch}").strip()
+
+
 def ensure_clone(full: str) -> Path:
     d = clone_dir(full)
     if not (d / ".git").exists():
@@ -379,13 +385,16 @@ def commit_turn(wt: Path, start: str, setup_left: dict[str, str], fallback: str,
     return git(wt, "rev-parse", "HEAD").strip()
 
 
-def untracked_files(wt: Path) -> dict[str, list[int]]:
-    """Every file git doesn't track, ignored ones too, with what changes when it is written."""
+def tracked_files(wt: Path) -> set[str]:
     r = subprocess.run(["git", "-C", str(wt), "ls-files", "-z"], capture_output=True, env=git_env(), timeout=600)
     if r.returncode != 0:
         raise RuntimeError("git ls-files failed")
-    tracked = {os.fsdecode(f) for f in r.stdout.split(b"\0")} | {".git"}
-    out = {}
+    return {os.fsdecode(f) for f in r.stdout.split(b"\0")} | {".git"}
+
+
+def untracked_files(wt: Path) -> dict[str, list[int]]:
+    """Every file git doesn't track, ignored ones too, with what changes when it is written."""
+    tracked, out = tracked_files(wt), {}
     for d, dirs, files in os.walk(wt):
         for f in dirs + files:
             path = os.path.relpath(os.path.join(d, f), wt)
@@ -400,19 +409,77 @@ def untracked_list(wt: Path) -> Path:
     return wt.parent / f".{wt.name}.untracked.json"
 
 
-def restore_untracked(full: str, key: str, wt: Path, base: str, log: Path) -> None:
-    """The untracked files as they were before the edits-only turns: others go, and setup runs again if one is missing."""
+def moved_dir(wt: Path) -> Path:
+    return wt.parent / f".{wt.name}.moved"
+
+
+def move_files(wt: Path, files: list[str], to: Path) -> None:
+    """Move files out of the worktree, with the folders that leaves empty; read-only folders (Go's modules) too."""
+    modes: dict[Path, int] = {}
+
+    def writable(d: Path) -> None:
+        mode = stat.S_IMODE(d.stat().st_mode)
+        if mode & 0o700 != 0o700:
+            modes.setdefault(d, mode)
+            d.chmod(mode | 0o700)
+
+    try:
+        for f in files:
+            writable((wt / f).parent)
+            (to / f).parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                shutil.move(wt / f, to / f)
+        # An empty folder can pass for an installed package. A submodule's own folder is tracked, and stays.
+        left = {d for f in files for d in (wt / f).parents if wt in d.parents}
+        tracked = tracked_files(wt)
+        for d in sorted(left, key=lambda d: len(d.parts), reverse=True):
+            if str(d.relative_to(wt)) not in tracked and not os.listdir(d):
+                writable(d.parent)
+                d.rmdir()
+    finally:
+        for d, mode in modes.items():
+            with contextlib.suppress(FileNotFoundError):
+                d.chmod(mode)
+
+
+def set_aside(key: str, wt: Path, log: Path) -> tuple[bool, str]:
+    """Move untracked files that are new or changed since the edits-only turns began into moved_dir.
+
+    Never deletes one: it may be the owner's. Says whether setup has to run again, and what to tell the owner.
+    """
     before = None  # an older version of this poller kept no list
     if load_state()["runs"][key].get("untracked") == "listed":
         before = json.loads(untracked_list(wt).read_text(encoding="utf-8"))
     now_there = untracked_files(wt)
     kept = {f: sig for f, sig in now_there.items() if before and before.get(f) == sig}
-    for f in now_there.keys() - kept.keys():
-        (wt / f).unlink(missing_ok=True)
-    if kept != before:
-        run_setup(full, wt, base, log)
-        save_run(key, setup_left=changed_files(wt))
-    save_run(key, untracked="")
+    move = sorted(now_there.keys() - kept.keys())
+    if move:
+        moved_dir(wt).mkdir(mode=0o700, exist_ok=True)
+        to = moved_dir(wt) / f"{dt.datetime.now(dt.timezone.utc):%Y%m%d-%H%M%S-%f}"
+        with open(log, "ab") as f:
+            f.write(f"== {now()} moving {len(move)} files git doesn't track to {to}\n".encode())
+        move_files(wt, move, to)
+    # Named whenever the folder is there, so also after a poll that was killed before it could say so.
+    n = sum(
+        len(files) + sum(os.path.islink(os.path.join(d, x)) for x in dirs) for d, dirs, files in os.walk(moved_dir(wt))
+    )
+    note = (
+        f" Files git doesn't track that may be new or changed since the last turn with full permissions are "
+        f"not in this turn. They were moved to `{tilde(moved_dir(wt))}` ({n} file{'s' * (n != 1)} so far): copy back what "
+        "you need after looking at it. That folder goes when this run's worktree does."
+        if n
+        else ""
+    )
+    return kept != before, note
+
+
+def remove_worktree(clone: Path, wt: Path) -> None:
+    for d, _, _ in os.walk(wt):  # a read-only folder (Go's modules) can't be emptied
+        with contextlib.suppress(OSError):
+            os.chmod(d, 0o700)
+    git(clone, "worktree", "remove", "--force", str(wt), check=False)
+    shutil.rmtree(wt, ignore_errors=True)
+    shutil.rmtree(moved_dir(wt), ignore_errors=True)
     untracked_list(wt).unlink(missing_ok=True)
 
 
@@ -668,7 +735,7 @@ def run_setup(full: str, wt: Path, base: str, log: Path) -> None:
     """The base branch's .prized/setup.sh, never a version the agent wrote."""
     clone = clone_dir(full)
     r = subprocess.run(
-        ["git", "-C", str(clone), "show", f"refs/remotes/origin/{base}:.prized/setup.sh"],
+        ["git", "-C", str(clone), "show", f"{origin_sha(clone, base)}:.prized/setup.sh"],
         capture_output=True,
         env=git_env(),
     )
@@ -755,7 +822,7 @@ def followup_prompt(author: str, request: str, trusted: bool) -> str:
 # --- one run, start to end ---
 
 HELD_NOTE = (
-    "It's held on the box. Read the diff there (`git -C {wt} diff {a} {b}`), then a member can comment "
+    "It's held on the box. Read the diff there (`git -C {wt} diff --text {a} {b}`), then a member can comment "
     "`/prized push` to push it, or `/prized drop` to throw it away."
 )
 OUTSIDE = "someone pushed to the branch, and no member has pushed a held change that covers it"
@@ -769,7 +836,12 @@ def hold(full: str, key: str, thread: int, head: str, said: str) -> None:
     # Pushing it gives a member's session full permissions on everything since the box's own last push, so
     # the member is shown that whole range, someone else's commits included.
     review = rec.get("outside_from") or since
-    then = " Pushing it gives the next turn full permissions on all of these files." if rec.get("trusted") else ""
+    then = (
+        " Pushing it gives the next turn full permissions on all of these files. Files you add there by hand are moved "
+        f"to `{tilde(moved_dir(wt))}` before that turn."
+        if rec.get("trusted")
+        else ""
+    )
     save_run(key, status="held", held_sha=head, held_from=since)
     comment(
         full,
@@ -915,11 +987,9 @@ def start_run(full: str, cfg: dict, number: int, issue: dict, event: dict, trust
         git(clone, "fetch", "--quiet", "--prune", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
         branch = free_branch(clone, number, attempt)
         wt = STATE_DIR / "work" / f"{repo_key(full)}-{number}"
-        if wt.exists():
-            git(clone, "worktree", "remove", "--force", str(wt), check=False)
-            shutil.rmtree(wt, ignore_errors=True)
+        remove_worktree(clone, wt)
         git(clone, "worktree", "prune")
-        git(clone, "worktree", "add", "--quiet", "-B", branch, str(wt), f"refs/remotes/origin/{base}")
+        git(clone, "worktree", "add", "--quiet", "-B", branch, str(wt), origin_sha(clone, base))
         start = git(wt, "rev-parse", "HEAD").strip()
         save_run(key, branch=branch, worktree=str(wt), base_sha=start)
         log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -958,7 +1028,7 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
         if rec.get("pushed"):
             branch = rec["branch"]
             git(wt, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-            remote = git(wt, "rev-parse", f"refs/remotes/origin/{branch}").strip()
+            remote = origin_sha(wt, branch)
             ours = git(wt, "rev-parse", "HEAD").strip()
             if remote != ours:
                 if not git_ok(wt, "merge-base", "--is-ancestor", "HEAD", remote):
@@ -999,12 +1069,19 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
         )
         return
     rec = save_run(key, status="running", status_before=status)
-    comment(full, thread, f"{WHO.get(rec['agent'], rec['agent'])} is continuing the same session on the box.")
+    log = Path(rec["log"])
     try:
-        if trusted and rec.get("untracked"):
-            restore_untracked(full, key, wt, rec["base"], Path(rec["log"]))
+        restore = trusted and rec.get("untracked")
+        setup_again, note = set_aside(key, wt, log) if restore else (False, "")
+        comment(full, thread, f"{WHO.get(rec['agent'], rec['agent'])} is continuing the same session on the box.{note}")
+        if setup_again:
+            run_setup(full, wt, rec["base"], log)
+            save_run(key, setup_left=changed_files(wt))
+        if restore:
+            save_run(key, untracked="")
+            untracked_list(wt).unlink(missing_ok=True)
         prompt = followup_prompt(author, request, trusted)
-        rc, session, final = run_agent(rec["agent"], trusted, rec["session"], prompt, wt, Path(rec["log"]))
+        rc, session, final = run_agent(rec["agent"], trusted, rec["session"], prompt, wt, log)
         save_run(key, session=session, turns=int(rec.get("turns", 1)) + 1)
         finish(full, number, key, start, rc, final, trusted, why)
     except Exception as e:
@@ -1294,9 +1371,7 @@ def prune(st_repos: dict) -> None:
         else:
             gone = str(rec.get("at", "")) < cutoff
         if gone:
-            git(clone_dir(full), "worktree", "remove", "--force", wt, check=False)
-            shutil.rmtree(wt, ignore_errors=True)
-            untracked_list(Path(wt)).unlink(missing_ok=True)
+            remove_worktree(clone_dir(full), Path(wt))
             git(clone_dir(full), "branch", "-D", rec.get("branch", ""), check=False)
             save_run(
                 key,
@@ -1531,8 +1606,8 @@ def main_watch(args) -> int:
 def newer_version_out() -> bool:
     try:
         with urllib.request.urlopen(SOURCE, timeout=5) as r:  # noqa: S310 (SOURCE is https, or a test's file)
-            m = re.search(rb'^VERSION = "(\d+)"', r.read(), re.M)
-    except (OSError, ValueError):
+            m = re.search(rb'^VERSION = "(\d{1,9})"', r.read(), re.M)
+    except (OSError, ValueError, http.client.HTTPException):
         return False
     return bool(m) and int(m.group(1)) > int(VERSION)
 
@@ -1546,14 +1621,14 @@ def main_status() -> int:
         print(
             f"{full}: label `{cfg['label']}`, {cfg['agent']}, base {cfg['base']}, members {', '.join('@' + m for m in cfg.get('members', []))}"
         )
+    runs = sorted(((k, r) for k, r in st["runs"].items() if r.get("status")), key=lambda kv: kv[1].get("at", ""))
+    for key, r in runs[-20:]:
+        print(f"  {str(r.get('at', ''))[:16]}  {key}  {r['status']}  {r.get('pr_url') or r.get('detail') or ''}")
     if newer_version_out():
         print(
             f"A newer version of this poller is out (this is {VERSION}). To update: curl -fsSLO {SOURCE} && "
             f"python3 prized_issues.py watch {next(iter(st['repos']))}"
         )
-    runs = sorted(((k, r) for k, r in st["runs"].items() if r.get("status")), key=lambda kv: kv[1].get("at", ""))
-    for key, r in runs[-20:]:
-        print(f"  {str(r.get('at', ''))[:16]}  {key}  {r['status']}  {r.get('pr_url') or r.get('detail') or ''}")
     return 0
 
 

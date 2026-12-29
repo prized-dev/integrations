@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -640,6 +642,31 @@ class FollowupTest(Box):
         self.assertIn("edits only (opened by @outsider)", said)
         self.assertIn("in their own words", said)
 
+    def test_the_diff_command_shows_text_whatever_the_attributes_say(self):
+        self.watch()
+        self.plan({"write": {".gitattributes": "* -diff\n", "run.sh": "echo hello\n"}})
+        n = self.fake.open_issue("Bug", "b", author="outsider")
+        self.fake.label(n)
+        self.poll()
+        cmd = self.fake.bot_comments(n)[-1].split("Read the diff there (`")[1].split("`")[0]
+        self.assertIn("+echo hello", sh("sh", "-c", cmd, env=self.env))
+
+    def test_a_read_only_folder_doesnt_stop_a_fresh_run(self):
+        self.watch()
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        rec = self.run_of(n)
+        mod = Path(rec["worktree"]) / "node_modules" / "mod"
+        mod.mkdir(parents=True)
+        (mod / "go.mod").write_text("module m\n")
+        mod.chmod(0o555)
+        self.fake.pulls[rec["pr"]]["state"] = "closed"
+        self.fake.label(n)
+        self.poll()
+        self.assertEqual((self.run_of(n)["status"], self.run_of(n)["attempt"]), ("pr", 2))
+        self.assertFalse(mod.exists())
+
     def test_a_long_list_of_changed_files_starts_with_scripts_and_settings(self):
         self.watch()
         files = {f"docs/page{i:02d}.md": "x\n" for i in range(45)}
@@ -803,6 +830,23 @@ class UpdateTest(Box):
         self.assertNotIn("newer version", self.run_cli().stdout)
         source.write_text(f'VERSION = "{int(pi.VERSION) + 1}"  # x\n')
         self.assertIn("watch acme/app", self.run_cli().stdout)
+
+    def test_status_lists_the_runs_when_the_version_cant_be_read(self):
+        self.start()
+        for answer in (b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nVERSION", b"not http\r\n\r\n"):
+            with socket.create_server(("127.0.0.1", 0)) as srv:
+
+                def reply(srv=srv, answer=answer):
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.recv(65536)
+                        conn.sendall(answer)
+
+                t = threading.Thread(target=reply, daemon=True)
+                t.start()
+                self.env["PRIZED_ISSUES_SOURCE"] = f"http://127.0.0.1:{srv.getsockname()[1]}/"
+                self.assertIn("acme/app#1  pr", self.run_cli().stdout)
+                t.join(10)
 
 
 class ReviewFixesTest(Box):
