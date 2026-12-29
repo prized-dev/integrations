@@ -513,6 +513,9 @@ def run_agent(agent: str, trusted: bool, session: str, prompt: str, wt: Path, lo
         f.write(
             f"\n== {now()} {agent} ({'auto' if trusted else 'edits only'}){' resume' if session else ''}\n".encode()
         )
+        # Out of Python's buffer before the agent appends to the same file, or `start` lands inside the agent's
+        # first line and Codex's thread id (only on that line) is lost.
+        f.flush()
         start = f.tell()
         try:
             p = subprocess.Popen(
@@ -664,7 +667,10 @@ def finish(full: str, number: int, key: str, start: str, rc: int, final: str, tr
         )
         return
     if not trusted:
-        stat = git(wt, "diff", "--stat=100", since, head).strip().splitlines()
+        # Pushing it gives the next turn full permissions on everything since the box's own last push, so
+        # the member is shown that whole range, someone else's commits included.
+        review = rec.get("outside_from") or since
+        stat = git(wt, "diff", "--stat=100", "--summary", review, head).strip().splitlines()
         stat = "\n".join(stat[:40] + (["..."] if len(stat) > 40 else []))
         save_run(key, status="held", held_sha=head, held_from=since)
         comment(
@@ -672,7 +678,7 @@ def finish(full: str, number: int, key: str, start: str, rc: int, final: str, tr
             thread,
             f"{who} made a change, edits only ({why}), so it couldn't run commands or reach the network, and "
             f"nothing ran the tests:\n\n```\n{stat}\n```\n\n"
-            + HELD_NOTE.format(wt=tilde(wt), a=since[:12], b=head[:12]),
+            + HELD_NOTE.format(wt=tilde(wt), a=review[:12], b=head[:12]),
         )
         return
     push_and_report(full, number, key, head, final)
@@ -701,10 +707,10 @@ def push_and_report(full: str, number: int, key: str, head: str, final: str) -> 
     shown = final if rec.get("trusted") and not secret_in(final, read_token(full)) else ""
     summary = f"\n\n{quiet_mentions(clean_text(shown, 4000)).strip()}" if shown else ""
     if rec.get("pr"):
-        save_run(key, status="pr", held_sha="", pushed=head)
+        save_run(key, status="pr", held_sha="", pushed=head, outside_from="")
         comment(full, rec["pr"], f"Pushed `{head[:12]}` to this branch.{summary}")
         return
-    save_run(key, pushed=head)
+    save_run(key, pushed=head, outside_from="")
     title = git(wt, "log", "-1", "--format=%s", head).strip()[:200] or f"Issue #{number}"
     body = (
         f"Closes #{number}.{summary}\n\n---\n{who} worked on this on a Prized box for @{rec.get('actor')}. "
@@ -802,7 +808,8 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
             branch = rec["branch"]
             git(wt, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
             remote = git(wt, "rev-parse", f"refs/remotes/origin/{branch}").strip()
-            if remote != git(wt, "rev-parse", "HEAD").strip():
+            ours = git(wt, "rev-parse", "HEAD").strip()
+            if remote != ours:
                 if not git_ok(wt, "merge-base", "--is-ancestor", "HEAD", remote):
                     save_run(key, status="diverged")
                     comment(
@@ -812,11 +819,18 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
                         "the issue and add it back to start fresh.",
                     )
                     return
+                # Anyone with write access can push to this branch, and nothing here says who did: every turn on
+                # top of someone else's commits runs edits only and is held, like text from outside the list,
+                # until a member pushes a held change. Saved before the merge, so neither a refused or empty
+                # turn nor a crash mid-update leaves the next one in full auto on the same commits.
+                rec = save_run(key, outside_from=rec.get("outside_from") or ours)
                 git(wt, "merge", "--quiet", "--ff-only", remote)
-                save_run(key, pushed=remote)
-                # Anyone with write access can push to this branch, and nothing here says who did: a turn on
-                # top of someone else's commits runs edits only and is held, like text from outside the list.
-                trusted, why = False, "someone pushed to the branch since the box did"
+                rec = save_run(key, pushed=remote)
+            elif ours != rec["pushed"] and not rec.get("outside_from"):
+                # Past the box's last push with nothing saying why (a poll killed mid-update): count it as outside.
+                rec = save_run(key, outside_from=rec["pushed"], pushed=ours)
+        if rec.get("outside_from"):
+            trusted, why = False, "someone pushed to the branch since the box did"
         start = git(wt, "rev-parse", "HEAD").strip()
     except Exception as e:
         comment(full, thread, f"The box couldn't update the branch ({type(e).__name__}: {str(e)[:200]}).")
@@ -1044,7 +1058,9 @@ def poll_labels(full: str, cfg: dict, members: set[int], dry: bool) -> bool:
         elif rec.get("status") == "held":
             decision = "already has a run"
             notice = "A change for this issue is held on the box: a member's `/prized push` pushes it, `/prized drop` throws it away."
-        elif rec.get("status") == "pr" and rec.get("pr") and pr_is_open(full, rec["pr"]):
+        elif (
+            rec.get("status") == "pr" and rec.get("pr") and not rec.get("outside_from") and pr_is_open(full, rec["pr"])
+        ):
             decision = "already has a run"
             notice = (
                 f"This issue already has #{rec['pr']}: comment `/prized <request>` there to continue the same session."
