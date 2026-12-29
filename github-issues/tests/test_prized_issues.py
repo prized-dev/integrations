@@ -619,6 +619,42 @@ class FollowupTest(Box):
         self.assertIn("--dangerously-skip-permissions", self.calls()[2]["argv"])
         self.assertFalse(self.run_of(n).get("outside_from"))
 
+    def test_an_edits_only_turn_without_changes_says_why_and_the_way_out(self):
+        self.watch()
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {}, {})
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr = self.run_of(n)["pr"]
+        self.push_as_someone_else("prized/issue-1")
+        self.fake.comment(pr, "/prized run the tests", author="owner")
+        self.poll()
+        said = self.fake.bot_comments(pr)[-1]
+        for part in ("without changing anything", "edits only (someone pushed to the branch", "add it back to start"):
+            self.assertIn(part, said)
+        # On outside text relabeling gives edits only again, so the way out is another one.
+        m = self.fake.open_issue("Bug", "b", author="outsider")
+        self.fake.label(m)
+        self.poll()
+        said = self.fake.bot_comments(m)[-1]
+        self.assertIn("edits only (opened by @outsider)", said)
+        self.assertIn("in their own words", said)
+
+    def test_a_long_list_of_changed_files_starts_with_scripts_and_settings(self):
+        self.watch()
+        files = {f"docs/page{i:02d}.md": "x\n" for i in range(45)}
+        files.update({"package.json": "{}\n", "tests/conftest.py": "\n", "src/app.py": "\n", "z/" + "n" * 240: "x\n"})
+        self.plan({"write": files})
+        n = self.fake.open_issue("Bug", "b", author="outsider")
+        self.fake.label(n)
+        self.poll()
+        held = self.fake.bot_comments(n)[-1]
+        listed = held.split("```")[1].strip().splitlines()
+        self.assertEqual([ln.split()[1] for ln in listed[:3]], ["package.json", "tests/conftest.py", "src/app.py"])
+        self.assertEqual(listed[-1], "... and 9 more files")
+        self.assertEqual(len(listed), 41)
+        self.assertLess(max(map(len, listed)), 230)
+
     def test_an_untrusted_session_stays_edits_only(self):
         self.watch()
         n = self.fake.open_issue("Bug", "b", author="outsider")
@@ -676,6 +712,97 @@ class SetupTest(Box):
         self.assertNotIn("package-lock.json", files, "setup output stays out of follow-ups too")
         self.assertEqual((self.home / "setup-runs").read_text(), "ran\n")
         self.assertFalse((self.home / "evil").exists())
+
+
+class UpdateTest(Box):
+    """A box whose runs were started by an older version: their state has none of the newer fields."""
+
+    def older(self, n: int, **fields):
+        with pi_state(self.env) as st:
+            rec = st["runs"][f"{FULL}#{n}"]
+            for k in ("outside_from", "untracked"):
+                rec.pop(k, None)
+            rec.update(fields)
+
+    def start(self, *plan) -> dict:
+        self.watch()
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, *plan)
+        self.fake.label(self.fake.open_issue("a", "b"))
+        self.poll()
+        return self.run_of(1)
+
+    def move_onto_someone_elses_commit(self, rec: dict) -> str:
+        """What the older version did on a follow-up."""
+        FollowupTest.push_as_someone_else(self, "prized/issue-1")
+        theirs, wt = self.remote("prized/issue-1"), rec["worktree"]
+        sh("git", "-C", wt, "fetch", "-q", "origin", "prized/issue-1")
+        sh("git", "-C", wt, "merge", "-q", "--ff-only", theirs)
+        return theirs
+
+    def say(self, rec: dict, text: str) -> str:
+        self.fake.comment(rec["pr"], text, author="owner")
+        self.poll()
+        return self.fake.bot_comments(rec["pr"])[-1]
+
+    def test_a_run_on_someone_elses_commits_goes_on_edits_only(self):
+        rec = self.start({"write": {"more.txt": "2\n"}}, {})
+        self.older(1, pushed=self.move_onto_someone_elses_commit(rec))
+        FollowupTest.push_as_someone_else(self, "prized/issue-1", "human2.txt")
+        held = self.say(rec, "/prized go")
+        self.assertIn("--restricted", self.calls()[1]["argv"])
+        self.assertIn("human.txt", held)
+        self.assertIn("human2.txt", held)
+        self.say(rec, "/prized push")
+        self.say(rec, "/prized go")
+        self.assertIn("--dangerously-skip-permissions", self.calls()[2]["argv"])
+
+    def test_a_held_change_is_shown_in_full_before_it_is_pushed(self):
+        rec = self.start()
+        theirs = self.move_onto_someone_elses_commit(rec)
+        wt = rec["worktree"]
+        (Path(wt) / "more.txt").write_text("2\n")
+        sh("git", "-C", wt, "add", "-A")
+        sh("git", "-C", wt, "-c", "user.name=b", "-c", "user.email=b@e", "commit", "-qm", "more")
+        head = sh("git", "-C", wt, "rev-parse", "HEAD").strip()
+        self.older(1, pushed=theirs, status="held", held_sha=head, held_from=theirs)
+        said = self.say(rec, "/prized push")
+        self.assertEqual(self.remote("prized/issue-1"), theirs, "not pushed yet")
+        for part in ("Not pushed yet", "human.txt", "more.txt"):
+            self.assertIn(part, said)
+        self.assertIn("Pushed", self.say(rec, "/prized push"))
+        self.assertEqual(self.remote("prized/issue-1"), head)
+
+    def test_other_runs_go_on_as_before(self):
+        rec = self.start({"write": {"more.txt": "2\n"}, "commit": "more"})
+        self.older(1)
+        self.assertIn("Pushed", self.say(rec, "/prized go"))
+        self.assertIn("--dangerously-skip-permissions", self.calls()[1]["argv"])
+
+    def test_a_run_without_a_reflog_counts_as_someone_elses(self):
+        rec = self.start({})
+        self.older(1)
+        sh("git", "-C", rec["worktree"], "reflog", "expire", "--expire=all", "--all")
+        self.say(rec, "/prized go")
+        self.assertIn("--restricted", self.calls()[1]["argv"])
+
+    def test_watch_replaces_the_script_whole_while_it_is_in_use(self):
+        self.watch()
+        installed = self.state_dir / "prized_issues.py"
+        installed.write_text("older\n")
+        with open(installed) as in_use:
+            self.run_cli("watch", FULL, stdin="\n")
+            self.assertEqual(in_use.read(), "older\n")
+        self.assertEqual(installed.read_text(), SCRIPT.read_text())
+
+    def test_status_says_when_a_newer_version_is_out(self):
+        self.watch()
+        source = self.tmp / "source.py"
+        self.env["PRIZED_ISSUES_SOURCE"] = f"file://{source}"
+        self.assertNotIn("newer version", self.run_cli().stdout, "no answer, nothing said")
+        source.write_text(f'VERSION = "{pi.VERSION}"\n')
+        self.assertNotIn("newer version", self.run_cli().stdout)
+        source.write_text(f'VERSION = "{int(pi.VERSION) + 1}"  # x\n')
+        self.assertIn("watch acme/app", self.run_cli().stdout)
 
 
 class ReviewFixesTest(Box):

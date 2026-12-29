@@ -28,6 +28,17 @@ Step-by-step guide: [prized.dev/docs/github-issues](https://prized.dev/docs/gith
 
 4. Label an issue `prized`.
 
+## Update it
+
+A box runs its own copy of the script and never updates it by itself. `python3 ~/.prized-issues/prized_issues.py` says when a newer version is out. To update, on the box:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/prized-dev/integrations/main/github-issues/prized_issues.py
+python3 prized_issues.py watch OWNER/REPO    # Enter keeps the saved token
+```
+
+Once is enough for all the repos it watches. Your settings, runs and held changes stay, and the timer can stay on: a run in progress ends on the old version, and the next poll uses the new one. If a run from before the update already took in commits someone else pushed, its next turns are edits only, and a change that was held is shown again in full before `/prized push` pushes it.
+
 ## Commands
 
 | On GitHub | What happens |
@@ -52,7 +63,7 @@ Logs are in `~/.prized-issues/logs/`, one per run. A repo with `.prized/setup.sh
 
 - **Members only.** The token's owner, plus anyone named with `--members`, matched by GitHub user id. A label or a `/prized` comment from anyone else is ignored, write access or not, so a collaborator can't spend your plan or run commands on your box.
 - **Members' own text runs in full auto** (`claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`), so the agent can install, build and run tests. Label only issues you'd paste into the agent yourself.
-- **Text anyone else wrote, edited or retitled runs edits only,** in Claude Code's `--restricted` mode: no commands, no web fetches, no skills or subagents, file tools confined to the worktree, no settings or MCP servers from the repo. The issue text goes in as data, not instructions. The change is committed on the box and held: the poller comments the list of changed files, and nothing is pushed until a member comments `/prized push` (or `/prized drop`). A session that started this way stays edits-only for its follow-ups. Codex has no such mode (its sandbox runs commands and reads the whole disk), so with `--agent codex` outside text doesn't run at all.
+- **Text anyone else wrote, edited or retitled runs edits only,** in Claude Code's `--restricted` mode: no commands, no web fetches, no skills or subagents, file tools confined to the worktree, no settings or MCP servers from the repo. The issue text goes in as data, not instructions. The change is committed on the box and held: the poller comments the list of changed files (scripts and settings first, and how many more there are past 40), and nothing is pushed until a member comments `/prized push` (or `/prized drop`). A session that started this way stays edits-only for its follow-ups. Codex has no such mode (its sandbox runs commands and reads the whole disk), so with `--agent codex` outside text doesn't run at all.
 - **A follow-up on a branch someone else pushed to runs edits only too,** and is held the same way: anyone with write access can push to `prized/issue-N`, and nothing says who did. Every turn stays that way, even one that changed nothing or was refused, until a member pushes a held change; the held diff covers the other person's commits too, since pushing it gives the next turn full permissions on them.
 - **An edit history too long to check counts as outside text,** and so does an issue GitHub can't fully answer for.
 - **An issue changed after the label went on doesn't run.** Remove the label and add it again to run it as it reads now. Edited `/prized` comments don't count either.
@@ -77,4 +88,4 @@ Every commit not yet on GitHub is checked, and the push is refused (with a comme
 scripts/test.sh github-issues
 ```
 
-Offline: a stand-in for the GitHub REST and GraphQL calls on loopback, a local bare repo for the git side, and stand-ins for `claude`, `codex` and `systemctl` (`tests/bin`). They cover label to pull request, follow-ups resuming the same session, members and non-members, held changes and `/prized push`, edits after the label, refused pushes, setup output kept out of commits, and a branch someone else pushed to or rewrote.
+Offline: a stand-in for the GitHub REST and GraphQL calls on loopback, a local bare repo for the git side, and stand-ins for `claude`, `codex` and `systemctl` (`tests/bin`). They cover label to pull request, follow-ups resuming the same session, members and non-members, held changes and `/prized push`, edits after the label, refused pushes, setup output kept out of commits, a branch someone else pushed to or rewrote, and updating a box that has runs.

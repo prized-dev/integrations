@@ -30,6 +30,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -37,13 +38,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1"
+VERSION = "2"  # one more with each change a box should get: the status command compares it with SOURCE's
 HOME = Path(os.environ.get("HOME") or str(Path.home()))
 STATE_DIR = Path(os.environ.get("PRIZED_ISSUES_HOME") or str(HOME / ".prized-issues"))
 TOKENS = STATE_DIR / "tokens"  # one fine-grained token per repo, 0600
 STATE_FILE = STATE_DIR / "state.json"
 API = (os.environ.get("PRIZED_ISSUES_API") or "https://api.github.com").rstrip("/")
 GIT_URL = os.environ.get("PRIZED_ISSUES_GIT_URL") or "https://github.com/{owner}/{repo}.git"
+SOURCE = os.environ.get("PRIZED_ISSUES_SOURCE") or (
+    "https://raw.githubusercontent.com/prized-dev/integrations/main/github-issues/prized_issues.py"
+)
 DOCS = "https://prized.dev/docs/github-issues"
 FOOTER_LINK = f"{DOCS}?utm_source=github&utm_medium=pull_request&utm_campaign=agent-issues"
 # The page that makes a fine-grained token, prefilled (no token in it).
@@ -82,6 +86,18 @@ CACHES = (
     "node_modules/",
     ".DS_Store",
 )
+# Files that run by themselves, or that tools and agents take commands from; then files that only get read.
+RUNS = re.compile(
+    r"(^|/)(package\.json|[^/]*[.-]lock(b|\.json|\.ya?ml)?|go\.(mod|sum)|(gnu)?makefile"
+    r"|[^/]*\.(mk|sh|bash|zsh|fish|ps1|bat|cmd|gradle|kts|cmake)"
+    r"|conftest\.py|setup\.(py|cfg)|pyproject\.toml|requirements[^/]*\.txt|(tox|pytest)\.ini|noxfile\.py|tasks\.py"
+    r"|sitecustomize\.py|[^/]*\.pth|[^/]*\.config\.[^/]*|build\.rs|cargo\.toml|cmakelists\.txt|pom\.xml|gemfile"
+    r"|rakefile|justfile|procfile|[^/]*dockerfile[^/]*|(docker-)?compose[^/]*\.ya?ml|taskfile[^/]*"
+    r"|(claude|agents)[^/]*\.md|\.[^/]+)$"  # the last: dotfiles (.npmrc, .envrc, .mcp.json, .gitattributes)
+    r"|(^|/)(\.[^/]+|bin|scripts|node_modules)/",  # .claude/, .github/, .husky/, .venv/
+    re.I,
+)
+READ_ONLY = re.compile(r"\.(md|mdx|rst|txt|adoc|csv|svg|png|jpe?g|gif|webp|ico|pdf|woff2?)$", re.I)
 AGENT_ENV_DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 WHO = {"claude": "Claude Code", "codex": "Codex"}
 # Who wrote, edited and retitled the issue (totalCount says whether the lists are complete), and the latest labels.
@@ -363,6 +379,111 @@ def commit_turn(wt: Path, start: str, setup_left: dict[str, str], fallback: str,
     return git(wt, "rev-parse", "HEAD").strip()
 
 
+def untracked_files(wt: Path) -> dict[str, list[int]]:
+    """Every file git doesn't track, ignored ones too, with what changes when it is written."""
+    r = subprocess.run(["git", "-C", str(wt), "ls-files", "-z"], capture_output=True, env=git_env(), timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError("git ls-files failed")
+    tracked = {os.fsdecode(f) for f in r.stdout.split(b"\0")} | {".git"}
+    out = {}
+    for d, dirs, files in os.walk(wt):
+        for f in dirs + files:
+            path = os.path.relpath(os.path.join(d, f), wt)
+            with contextlib.suppress(FileNotFoundError):  # something left running may be cleaning up
+                st = os.lstat(wt / path)
+                if path not in tracked and not stat.S_ISDIR(st.st_mode):
+                    out[path] = [st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode]
+    return out
+
+
+def untracked_list(wt: Path) -> Path:
+    return wt.parent / f".{wt.name}.untracked.json"
+
+
+def restore_untracked(full: str, key: str, wt: Path, base: str, log: Path) -> None:
+    """The untracked files as they were before the edits-only turns: others go, and setup runs again if one is missing."""
+    before = None  # an older version of this poller kept no list
+    if load_state()["runs"][key].get("untracked") == "listed":
+        before = json.loads(untracked_list(wt).read_text(encoding="utf-8"))
+    now_there = untracked_files(wt)
+    kept = {f: sig for f, sig in now_there.items() if before and before.get(f) == sig}
+    for f in now_there.keys() - kept.keys():
+        (wt / f).unlink(missing_ok=True)
+    if kept != before:
+        run_setup(full, wt, base, log)
+        save_run(key, setup_left=changed_files(wt))
+    save_run(key, untracked="")
+    untracked_list(wt).unlink(missing_ok=True)
+
+
+def from_older_version(key: str, rec: dict, wt: Path) -> dict:
+    """A run an older version of this poller started: its state doesn't say whether someone else's commits are in it.
+
+    The worktree's reflog does: the poller moves onto them with `git merge --ff-only <sha>`, and nothing else here
+    does that. Without a full reflog, everything since the base counts as someone else's.
+    """
+    if "untracked" in rec:
+        return rec
+    outside = rec.get("outside_from") or ""
+    if not outside and rec.get("pushed"):
+        moves = [ln.split(" ", 1) for ln in git(wt, "log", "-g", "--format=%H %gs", "HEAD").splitlines()][::-1]
+        if not moves or moves[0][0] != rec["base_sha"]:
+            outside = rec["base_sha"]
+        for (ours, _), (_, what) in zip(moves, moves[1:]):
+            if not outside and re.fullmatch(r"merge [0-9a-f]{40}: Fast-forward", what):
+                outside = ours
+    return save_run(key, outside_from=outside, untracked="unknown" if outside else "")
+
+
+def change_list(wt: Path, a: str, b: str) -> str:
+    """The files a..b changes, those that can run something first; how many more there are when it's cut."""
+    # Without -z git quotes odd names, so each stays on its line.
+    out = git(
+        wt,
+        "-c",
+        "core.quotePath=true",
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-color",
+        "--raw",
+        "--numstat",
+        a,
+        b,
+    )
+    rows, counts = [], {}
+    for ln in out.splitlines():
+        if ln.startswith(":"):
+            meta, path = ln.split("\t", 1)
+            rows.append((path, meta.split()[1], meta.split()[4]))
+        elif ln:
+            plus, minus, path = ln.split("\t", 2)
+            counts[path] = "binary" if plus == "-" else f"+{plus} -{minus}"
+
+    def rank(row) -> tuple[int, str]:
+        path, mode, _ = row
+        name = path.strip('"')
+        if mode in ("100755", "120000", "160000") or RUNS.search(name):
+            return 0, path
+        return (2 if READ_ONLY.search(name) else 1), path
+
+    rows.sort(key=rank)
+    kinds = {"100755": "  (executable)", "120000": "  (symlink)", "160000": "  (submodule)"}
+    lines = [
+        f"{status}  {path if len(path) <= 200 else path[:100] + '...' + path[-97:]}  {counts.get(path, '')}"
+        f"{kinds.get(mode, '')}"
+        for path, mode, status in rows[:40]
+    ]
+    more = rows[40:]
+    if more:
+        first = sum(rank(x)[0] == 0 for x in more)
+        lines.append(
+            f"... and {len(more)} more file{'s' * (len(more) > 1)}"
+            + (f", {first} of them scripts or settings" if first else "")
+        )
+    return "\n".join(lines)
+
+
 def secret_in(text: str, token: str) -> str:
     """What secret-shaped thing text holds, or ""."""
     if token and (token in text or base64.b64encode(token.encode()).decode()[:24] in text):
@@ -547,7 +668,9 @@ def run_setup(full: str, wt: Path, base: str, log: Path) -> None:
     """The base branch's .prized/setup.sh, never a version the agent wrote."""
     clone = clone_dir(full)
     r = subprocess.run(
-        ["git", "-C", str(clone), "show", f"origin/{base}:.prized/setup.sh"], capture_output=True, env=git_env()
+        ["git", "-C", str(clone), "show", f"refs/remotes/origin/{base}:.prized/setup.sh"],
+        capture_output=True,
+        env=git_env(),
     )
     if r.returncode != 0:
         return
@@ -635,6 +758,26 @@ HELD_NOTE = (
     "It's held on the box. Read the diff there (`git -C {wt} diff {a} {b}`), then a member can comment "
     "`/prized push` to push it, or `/prized drop` to throw it away."
 )
+OUTSIDE = "someone pushed to the branch, and no member has pushed a held change that covers it"
+
+
+def hold(full: str, key: str, thread: int, head: str, said: str) -> None:
+    """Hold head for a member, who is shown all that pushing it vouches for."""
+    rec = load_state()["runs"][key]
+    wt = Path(rec["worktree"])
+    since = rec.get("pushed") or rec["base_sha"]
+    # Pushing it gives a member's session full permissions on everything since the box's own last push, so
+    # the member is shown that whole range, someone else's commits included.
+    review = rec.get("outside_from") or since
+    then = " Pushing it gives the next turn full permissions on all of these files." if rec.get("trusted") else ""
+    save_run(key, status="held", held_sha=head, held_from=since)
+    comment(
+        full,
+        thread,
+        f"{said}\n\n```\n{change_list(wt, review, head)}\n```\n\n"
+        + HELD_NOTE.format(wt=tilde(wt), a=review, b=head)
+        + then,
+    )
 
 
 def finish(full: str, number: int, key: str, start: str, rc: int, final: str, trusted: bool, why: str = "") -> None:
@@ -652,6 +795,17 @@ def finish(full: str, number: int, key: str, start: str, rc: int, final: str, tr
         save_run(key, status=status, detail=ended)
         shown = final if trusted and not secret_in(final, read_token(full)) else ""
         tail = f"\n\n> {quiet_mentions(clean_text(shown, 1500))}" if shown else ""
+        if not trusted:
+            tail = (
+                f"\n\nThis turn was edits only ({why}): it couldn't run commands or tests, or reach the network. "
+                + (
+                    "So are the next ones. To get full permissions back, ask for a change and comment `/prized push` once "
+                    "it's held, or remove the label from the issue and add it back to start fresh."
+                    if rec.get("outside_from")
+                    else "Every turn on this issue is. For one with full permissions, a member can open an issue with the "
+                    "request in their own words."
+                )
+            )
         comment(full, thread, f"{who} {ended} without changing anything, so there's nothing to push.{log_note}{tail}")
         return
     # Everything not on GitHub yet is checked, not just this turn: an earlier refused change never rides along.
@@ -667,18 +821,13 @@ def finish(full: str, number: int, key: str, start: str, rc: int, final: str, tr
         )
         return
     if not trusted:
-        # Pushing it gives the next turn full permissions on everything since the box's own last push, so
-        # the member is shown that whole range, someone else's commits included.
-        review = rec.get("outside_from") or since
-        stat = git(wt, "diff", "--stat=100", "--summary", review, head).strip().splitlines()
-        stat = "\n".join(stat[:40] + (["..."] if len(stat) > 40 else []))
-        save_run(key, status="held", held_sha=head, held_from=since)
-        comment(
+        hold(
             full,
+            key,
             thread,
+            head,
             f"{who} made a change, edits only ({why}), so it couldn't run commands or reach the network, and "
-            f"nothing ran the tests:\n\n```\n{stat}\n```\n\n"
-            + HELD_NOTE.format(wt=tilde(wt), a=review[:12], b=head[:12]),
+            "nothing ran the tests:",
         )
         return
     push_and_report(full, number, key, head, final)
@@ -752,6 +901,7 @@ def start_run(full: str, cfg: dict, number: int, issue: dict, event: dict, trust
             "base": base,
             "trusted": trusted,
             "untrusted_because": why,
+            "untracked": "",
             "attempt": attempt,
             "title": " ".join(clean_text(issue.get("title"), 200).split()),
             "log": str(log),
@@ -769,7 +919,7 @@ def start_run(full: str, cfg: dict, number: int, issue: dict, event: dict, trust
             git(clone, "worktree", "remove", "--force", str(wt), check=False)
             shutil.rmtree(wt, ignore_errors=True)
         git(clone, "worktree", "prune")
-        git(clone, "worktree", "add", "--quiet", "-B", branch, str(wt), f"origin/{base}")
+        git(clone, "worktree", "add", "--quiet", "-B", branch, str(wt), f"refs/remotes/origin/{base}")
         start = git(wt, "rev-parse", "HEAD").strip()
         save_run(key, branch=branch, worktree=str(wt), base_sha=start)
         log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -804,6 +954,7 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
         return
     trusted, why = bool(rec.get("trusted")), rec.get("untrusted_because") or ""
     try:
+        rec = from_older_version(key, rec, wt)
         if rec.get("pushed"):
             branch = rec["branch"]
             git(wt, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
@@ -823,14 +974,18 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
                 # top of someone else's commits runs edits only and is held, like text from outside the list,
                 # until a member pushes a held change. Saved before the merge, so neither a refused or empty
                 # turn nor a crash mid-update leaves the next one in full auto on the same commits.
-                rec = save_run(key, outside_from=rec.get("outside_from") or ours)
+                if not rec.get("untracked"):
+                    write_private(untracked_list(wt), json.dumps(untracked_files(wt)))
+                rec = save_run(
+                    key, outside_from=rec.get("outside_from") or ours, untracked=rec.get("untracked") or "listed"
+                )
                 git(wt, "merge", "--quiet", "--ff-only", remote)
                 rec = save_run(key, pushed=remote)
             elif ours != rec["pushed"] and not rec.get("outside_from"):
                 # Past the box's last push with nothing saying why (a poll killed mid-update): count it as outside.
-                rec = save_run(key, outside_from=rec["pushed"], pushed=ours)
+                rec = save_run(key, outside_from=rec["pushed"], pushed=ours, untracked=rec["untracked"] or "unknown")
         if rec.get("outside_from"):
-            trusted, why = False, "someone pushed to the branch since the box did"
+            trusted, why = False, OUTSIDE
         start = git(wt, "rev-parse", "HEAD").strip()
     except Exception as e:
         comment(full, thread, f"The box couldn't update the branch ({type(e).__name__}: {str(e)[:200]}).")
@@ -846,6 +1001,8 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
     rec = save_run(key, status="running", status_before=status)
     comment(full, thread, f"{WHO.get(rec['agent'], rec['agent'])} is continuing the same session on the box.")
     try:
+        if trusted and rec.get("untracked"):
+            restore_untracked(full, key, wt, rec["base"], Path(rec["log"]))
         prompt = followup_prompt(author, request, trusted)
         rc, session, final = run_agent(rec["agent"], trusted, rec["session"], prompt, wt, Path(rec["log"]))
         save_run(key, session=session, turns=int(rec.get("turns", 1)) + 1)
@@ -864,6 +1021,18 @@ def push_held(full: str, key: str, thread: int) -> None:
     try:
         if git(wt, "rev-parse", "HEAD").strip() != head:
             comment(full, thread, "The held change moved on the box since it was held, so it wasn't pushed.")
+            return
+        older = "untracked" not in rec
+        rec = from_older_version(key, rec, wt)
+        if older and rec.get("outside_from"):
+            hold(
+                full,
+                key,
+                thread,
+                head,
+                "Not pushed yet: an older version of this poller held this change, and its comment may have left out "
+                "commits someone else pushed to the branch. This is all of it; comment `/prized push` again to push it:",
+            )
             return
         problems = check_commits(full, wt, rec.get("pushed") or rec["base_sha"], head)
         if problems:
@@ -1127,6 +1296,7 @@ def prune(st_repos: dict) -> None:
         if gone:
             git(clone_dir(full), "worktree", "remove", "--force", wt, check=False)
             shutil.rmtree(wt, ignore_errors=True)
+            untracked_list(Path(wt)).unlink(missing_ok=True)
             git(clone_dir(full), "branch", "-D", rec.get("branch", ""), check=False)
             save_run(
                 key,
@@ -1299,7 +1469,8 @@ def main_watch(args) -> int:
             print(f"Couldn't create the label `{label}` ({e}): add it on GitHub under Issues > Labels.")
     me_path = Path(__file__).resolve()
     if me_path != (STATE_DIR / "prized_issues.py").resolve():
-        shutil.copy(me_path, STATE_DIR / "prized_issues.py")  # the timer and git's credential helper run this copy
+        # The timer and git's credential helper run this copy. Replaced whole: a run may be in progress.
+        write_private(STATE_DIR / "prized_issues.py", me_path.read_text(encoding="utf-8"))
     try:
         ensure_clone(full)
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
@@ -1357,6 +1528,15 @@ def main_watch(args) -> int:
     return 0
 
 
+def newer_version_out() -> bool:
+    try:
+        with urllib.request.urlopen(SOURCE, timeout=5) as r:  # noqa: S310 (SOURCE is https, or a test's file)
+            m = re.search(rb'^VERSION = "(\d+)"', r.read(), re.M)
+    except (OSError, ValueError):
+        return False
+    return bool(m) and int(m.group(1)) > int(VERSION)
+
+
 def main_status() -> int:
     st = load_state()
     if not st["repos"]:
@@ -1365,6 +1545,11 @@ def main_status() -> int:
     for full, cfg in st["repos"].items():
         print(
             f"{full}: label `{cfg['label']}`, {cfg['agent']}, base {cfg['base']}, members {', '.join('@' + m for m in cfg.get('members', []))}"
+        )
+    if newer_version_out():
+        print(
+            f"A newer version of this poller is out (this is {VERSION}). To update: curl -fsSLO {SOURCE} && "
+            f"python3 prized_issues.py watch {next(iter(st['repos']))}"
         )
     runs = sorted(((k, r) for k, r in st["runs"].items() if r.get("status")), key=lambda kv: kv[1].get("at", ""))
     for key, r in runs[-20:]:
