@@ -740,6 +740,399 @@ class SetupTest(Box):
         self.assertEqual((self.home / "setup-runs").read_text(), "ran\n")
         self.assertFalse((self.home / "evil").exists())
 
+    def moved(self, wt: Path) -> dict[str, str]:
+        """What lies in the folder beside the worktree, by its name in the worktree."""
+        d = wt.parent / f".{wt.name}.moved"
+        return {str(p.relative_to(d)).split("/", 1)[1]: p.read_text() for p in d.glob("*/**/*") if p.is_file()}
+
+    def test_the_owners_own_files_are_moved_and_he_is_told_where(self):
+        self.watch()
+        self.plan(
+            {"write": {"fix.txt": "1\n"}, "commit": "first"},
+            {"write": {"more.txt": "2\n"}},
+            {"write": {"third.txt": "3\n"}},
+            {"write": {"fourth.txt": "4\n"}},
+            {"write": {"again.txt": "5\n"}},
+        )
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        rec = self.run_of(n)
+        pr, wt = rec["pr"], Path(rec["worktree"])
+        FollowupTest.push_as_someone_else(self, "prized/issue-1")
+
+        def say(text):
+            self.fake.comment(pr, text, author="owner")
+            self.poll()
+
+        def branch_files():
+            return sh("git", "-C", str(self.bare), "ls-tree", "-r", "--name-only", "prized/issue-1").split()
+
+        folder = f"~/.prized-issues/work/.{wt.name}.moved"
+        say("/prized go")
+        self.assertIn(f"moved to `{folder}`", self.fake.bot_comments(pr)[-1], "said before he adds any")
+        self.assertIn("`/prized drop` and closing the pull request can delete them", self.fake.bot_comments(pr)[-1])
+        (wt / "tests").mkdir()
+        (wt / "tests/test_mine.py").write_text("mine\n")
+        (wt / "node_modules/.env").write_text("KEY=1\n")
+        # Go's module cache: folders nobody may write to.
+        (wt / "node_modules/mod").mkdir()
+        (wt / "node_modules/mod/go.mod").write_text("module m\n")
+        (wt / "node_modules/mod").chmod(0o555)
+        say("/prized push")
+        say("/prized go")
+        self.assertIn("--dangerously-skip-permissions", self.calls()[2]["argv"])
+        self.assertEqual(self.run_of(n)["status"], "pr")
+        mine = {"tests/test_mine.py": "mine\n", "node_modules/.env": "KEY=1\n", "node_modules/mod/go.mod": "module m\n"}
+        self.assertEqual(self.moved(wt), mine)
+        self.assertFalse((wt / "tests").exists())
+        self.assertFalse((wt / "node_modules/mod").exists(), "an empty folder could pass for an installed module")
+        self.assertNotIn("tests/test_mine.py", branch_files())
+        said = [c for c in self.fake.bot_comments(pr) if "is continuing" in c][-1]
+        self.assertIn(f"`{folder}` (3 files", said)
+        self.assertIn(
+            f"moving 3 files git doesn't track to {wt.parent}/.{wt.name}.moved/", Path(rec["log"]).read_text()
+        )
+        # Copied back, it is part of the next turn, and the note isn't said again.
+        (wt / "tests").mkdir()
+        (wt / "tests/test_mine.py").write_text("mine\n")
+        say("/prized go")
+        self.assertIn("tests/test_mine.py", branch_files())
+        self.assertNotIn(folder, [c for c in self.fake.bot_comments(pr) if "is continuing" in c][-1])
+        # The folder goes once the pull request is closed.
+        self.fake.pulls[pr]["state"] = "closed"
+        (self.state_dir / ".pruned").unlink(missing_ok=True)
+        self.poll()
+        self.assertFalse(wt.exists())
+        self.assertFalse((wt.parent / f".{wt.name}.moved").exists())
+
+    def held_and_pushed(self) -> tuple[int, int, Path]:
+        """A run whose next turn has full permissions again, with two files of the owner's in the worktree."""
+        self.watch()
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {"write": {"more.txt": "2\n"}})
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr, wt = self.run_of(n)["pr"], Path(self.run_of(n)["worktree"])
+        FollowupTest.push_as_someone_else(self, "prized/issue-1")
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        (wt / "a.txt").write_text("a\n")
+        (wt / "z.txt").write_text("z\n")
+        self.fake.comment(pr, "/prized push", author="owner")
+        self.poll()
+        return n, pr, wt
+
+    def not_ours(self, folder: Path):
+        """The folder behaves like another user's: it can't be written to, and its mode can't be changed."""
+        folder.mkdir(parents=True)
+        (folder / "data").write_text("d\n")
+        folder.chmod(0o555)
+        (self.tmp / "site").mkdir()
+        (self.tmp / "site" / "sitecustomize.py").write_text(
+            "import os\nreal = os.chmod\n"
+            "def chmod(path, *a, **k):\n"
+            f"    if os.fspath(path) == {str(folder)!r}:\n"
+            "        raise PermissionError(1, 'Operation not permitted', os.fspath(path))\n"
+            "    return real(path, *a, **k)\n"
+            "os.chmod = chmod\n"
+        )
+        self.env["PYTHONPATH"] = str(self.tmp / "site")
+
+    def take(self, wt: Path, mode: int):
+        """The worktree's own folder behaves like another user's, for the poller and for the git it runs."""
+        wt.chmod(mode)
+        (self.tmp / "site").mkdir(exist_ok=True)
+        (self.tmp / "site" / "sitecustomize.py").write_text(
+            "import os\nreal, me = os.chmod, os.getuid()\nos.getuid = lambda: me + 1\n"
+            "def chmod(path, *a, **k):\n"
+            f"    if os.fspath(path) == {str(wt)!r}:\n"
+            "        raise PermissionError(1, 'Operation not permitted', os.fspath(path))\n"
+            "    return real(path, *a, **k)\n"
+            "os.chmod = chmod\n"
+        )
+        self.env.update(PYTHONPATH=str(self.tmp / "site"), GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
+
+    def warned_first(self, said: str, due: bool = True):
+        """The comment says what gets deleted before it gives the command that makes that possible."""
+        copy = "Copy out what you need from the worktree first"
+        chown = '`sudo chown -R "$(id -un)" ~/.prized-issues/work/acme__app-1`'
+        self.assertIn(chown, said)
+        moves = "A fresh start by label does too, except for files git doesn't track that may be new or changed"
+        self.assertEqual(moves in said, due)
+        self.assertEqual("and a fresh start by label both delete everything in it." in said, not due)
+        self.assertIn("the clean-up after a closed pull request", said)
+        self.assertLess(said.index(copy), said.index(chown))
+        self.assertLess(said.index("Stop a container that still uses the folder"), said.index(chown))
+
+    def relabel(self, n: int) -> str:
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        return self.fake.bot_comments(n)[-1]
+
+    def now_ours(self, folder: Path):
+        del self.env["PYTHONPATH"]
+        self.env.pop("GIT_TEST_ASSUME_DIFFERENT_OWNER", None)
+        folder.chmod(0o755)
+
+    def test_moved_files_outlast_an_interrupted_turn_and_a_fresh_start(self):
+        n, pr, wt = self.held_and_pushed()
+        folder = f"~/.prized-issues/work/.{wt.name}.moved"
+        # The poll died with one of the two files moved.
+        to = wt.parent / f".{wt.name}.moved" / "20260101-000000-000000"
+        to.mkdir(parents=True)
+        (wt / "a.txt").rename(to / "a.txt")
+        with pi_state(self.env) as st:
+            st["runs"][f"{FULL}#{n}"]["status"] = "running"
+        self.poll()
+        self.assertIn("was interrupted", self.fake.bot_comments(pr)[-1])
+        self.assertIn(f"`{folder}` (1 file so far)", self.fake.bot_comments(pr)[-1])
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        self.assertEqual((self.run_of(n)["status"], self.run_of(n)["attempt"]), ("pr", 2))
+        self.assertEqual(self.moved(wt), {"a.txt": "a\n", "z.txt": "z\n"})
+        self.assertFalse((wt / "z.txt").exists())
+        said = [c for c in self.fake.bot_comments(n) if "is working" in c][-1]
+        self.assertIn(f"`{folder}` (2 files so far)", said)
+        # They go with the fresh run's pull request, also when its worktree is gone already.
+        shutil.rmtree(wt)
+        self.fake.pulls[self.run_of(n)["pr"]]["state"] = "closed"
+        (self.state_dir / ".pruned").unlink(missing_ok=True)
+        self.poll()
+        self.assertFalse(to.parent.exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root can write to every folder")
+    def test_a_folder_of_another_users_stops_the_turn_and_loses_nothing(self):
+        n, pr, wt = self.held_and_pushed()
+        theirs = wt / "node_modules" / "db`$(x)`"
+        self.not_ours(theirs)
+        ours = {"a.txt": "a\n", "z.txt": "z\n"}
+        before = len(self.calls())
+        for _ in range(2):
+            self.fake.comment(pr, "/prized go", author="owner")
+            self.poll()
+            said = self.fake.bot_comments(pr)[-1]
+            self.assertIn("`~/.prized-issues/work/acme__app-1/node_modules/db?$(x)?`", said)
+            self.warned_first(said)
+            self.assertIn("comment `/prized <request>` again, which moves these files too", said)
+            self.assertIn(f"`~/.prized-issues/work/.{wt.name}.moved` (2 files so far)", said)
+            self.assertEqual(self.moved(wt), ours, "moved once, with no copy of what can't be moved")
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        self.assertIn("sudo chown", self.fake.bot_comments(n)[-1])
+        self.assertEqual(len(self.calls()), before, "no turn runs next to the file")
+        self.assertEqual(self.moved(wt), ours)
+        self.assertEqual((theirs / "data").read_text(), "d\n")
+        self.now_ours(theirs)
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        self.assertEqual(self.run_of(n)["status"], "pr")
+        self.assertIn("--dangerously-skip-permissions", self.calls()[-1]["argv"])
+        self.assertEqual(self.moved(wt), {**ours, "node_modules/db`$(x)`/data": "d\n"})
+        self.assertFalse(theirs.exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root can write to every folder")
+    def test_a_worktree_that_cant_be_removed_is_said_and_keeps_the_moved_files(self):
+        n, pr, wt = self.held_and_pushed()
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        ours = {"a.txt": "a\n", "z.txt": "z\n"}
+        self.assertEqual(self.moved(wt), ours)
+        theirs = wt / "node_modules" / "db"
+        self.not_ours(theirs)
+        self.fake.pulls[pr]["state"] = "closed"
+        (self.state_dir / ".pruned").unlink(missing_ok=True)
+        self.assertIn("node_modules/db", self.poll())
+        self.assertEqual(self.moved(wt), ours, "kept while the worktree is there")
+        self.assertTrue((wt / ".git").exists(), "not taken apart when it can't be finished")
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        said = self.fake.bot_comments(n)[-1]
+        self.assertIn("`~/.prized-issues/work/acme__app-1/node_modules/db`", said)
+        self.assertIn("and remove the label from the issue and add it back", said)
+        self.assertEqual(self.moved(wt), ours)
+        self.now_ours(theirs)
+        self.fake.unlabel(n)
+        self.fake.label(n)
+        self.poll()
+        self.assertEqual(self.run_of(n)["status"], "pr")
+        self.assertEqual(self.moved(wt), ours)
+
+    @unittest.skipIf(os.getuid() == 0, "root can write to every folder")
+    def test_a_fresh_start_says_what_it_deletes_before_the_command_that_lets_it(self):
+        self.watch()
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {"write": {"fix.txt": "2\n"}, "commit": "second"})
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        wt = Path(self.run_of(n)["worktree"])
+        theirs = wt / "node_modules" / "db"
+        self.not_ours(theirs)
+        self.fake.pulls[self.run_of(n)["pr"]]["state"] = "closed"
+        (self.state_dir / ".pruned").unlink(missing_ok=True)
+        self.warned_first(self.poll(), due=False)
+        self.warned_first(self.relabel(n), due=False)
+        self.assertEqual((theirs / "data").read_text(), "d\n")
+        self.assertTrue((wt / ".git").exists(), "nothing is deleted before he had the chance to copy")
+        self.now_ours(theirs)
+        self.relabel(n)
+        self.assertEqual(self.run_of(n)["status"], "pr")
+        self.assertFalse(theirs.exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root can write to every folder")
+    def test_files_still_to_move_outlast_a_clean_up_that_couldnt_finish(self):
+        for git_gone in (False, True):  # True: a clean-up by version 2 deleted .git, and the list of files
+            with self.subTest(git_gone=git_gone):
+                n, pr, wt = self.held_and_pushed()
+                theirs = wt / "node_modules" / "db"
+                self.not_ours(theirs)
+                self.fake.comment(pr, "/prized go", author="owner")
+                self.poll()
+                self.fake.pulls[pr]["state"] = "closed"
+                (self.state_dir / ".pruned").unlink(missing_ok=True)
+                self.assertIn("node_modules/db", self.poll())
+                if git_gone:
+                    (wt / ".git").unlink()
+                    (wt.parent / f".{wt.name}.untracked.json").unlink()
+                self.now_ours(theirs)
+                self.relabel(n)
+                self.assertEqual(self.run_of(n)["status"], "pr")
+                self.assertEqual(self.moved(wt)["node_modules/db/data"], "d\n")
+                self.assertFalse(theirs.exists())
+            self.doCleanups()
+            self.setUp()
+
+    @unittest.skipIf(os.getuid() == 0, "root can write to every folder")
+    def test_another_users_file_in_a_folder_like_tmp_stops_the_turn_without_a_copy(self):
+        n, pr, wt = self.held_and_pushed()
+        theirs = wt / "node_modules" / "db"
+        self.not_ours(theirs)
+        theirs.chmod(0o1777)
+        site = self.tmp / "site" / "sitecustomize.py"
+        site.write_text(
+            "import os\nme, stat = os.getuid() + 1, os.stat\nos.getuid = lambda: me\n"
+            "def mine(path, *a, **k):\n"
+            "    st = stat(path, *a, **k)\n"
+            f"    ours = not isinstance(path, int) and os.fspath(path) == {str(wt)!r}\n"
+            "    return os.stat_result((*st[:4], me, *st[5:])) if ours else st\n"
+            "os.stat = mine\n"
+            "def keep(real):\n"
+            "    def f(path, *a, **k):\n"
+            "        if os.fspath(path).endswith('/db/data') and '.moved' not in os.fspath(path):\n"
+            "            raise PermissionError(1, 'Operation not permitted', os.fspath(path))\n"
+            "        return real(path, *a, **k)\n"
+            "    return f\n"
+            "os.rename, os.unlink = keep(os.rename), keep(os.unlink)\n"
+        )
+        for _ in range(2):
+            self.fake.comment(pr, "/prized go", author="owner")
+            self.poll()
+            self.warned_first(self.fake.bot_comments(pr)[-1])
+            self.assertEqual(self.moved(wt), {"a.txt": "a\n", "z.txt": "z\n"})
+        self.assertEqual((theirs / "data").read_text(), "d\n")
+        self.now_ours(theirs)
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        self.assertEqual(self.run_of(n)["status"], "pr")
+        self.assertEqual(self.moved(wt)["node_modules/db/data"], "d\n")
+
+    @unittest.skipIf(os.getuid() == 0, "root can list every folder")
+    def test_a_folder_that_cant_be_listed_stops_the_turn_and_a_fresh_start_moves_what_is_in_it(self):
+        for mode in (0o000, 0o311):
+            with self.subTest(mode=oct(mode)):
+                n, pr, wt = self.held_and_pushed()
+                theirs = wt / "node_modules" / "pg"
+                self.not_ours(theirs)
+                theirs.chmod(mode)
+                before = len(self.calls())
+                self.fake.comment(pr, "/prized go", author="owner")
+                self.poll()
+                self.warned_first(self.fake.bot_comments(pr)[-1])
+                self.fake.pulls[pr]["state"] = "closed"
+                said = self.relabel(n)
+                self.warned_first(said)
+                self.assertIn("`~/.prized-issues/work/acme__app-1/node_modules/pg`", said)
+                self.assertEqual(len(self.calls()), before, "no turn runs next to it")
+                self.now_ours(theirs)
+                self.relabel(n)
+                self.assertEqual(self.run_of(n)["status"], "pr")
+                self.assertEqual(self.moved(wt), {"a.txt": "a\n", "z.txt": "z\n", "node_modules/pg/data": "d\n"})
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_worktree_another_user_took_stops_the_turn_and_goes_on_once_it_is_ours(self):
+        n, pr, wt = self.held_and_pushed()
+        self.take(wt, 0o755)
+        before = len(self.calls())
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        said = self.fake.bot_comments(pr)[-1]
+        self.warned_first(said)
+        self.assertIn("comment `/prized <request>` again", said)
+        self.fake.pulls[pr]["state"] = "closed"
+        self.warned_first(self.relabel(n))
+        self.assertEqual(len(self.calls()), before)
+        self.assertEqual(((wt / "a.txt").read_text(), self.moved(wt)), ("a\n", {}))
+        self.fake.pulls[pr]["state"] = "open"
+        self.now_ours(wt)
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        self.assertEqual(self.run_of(n)["status"], "pr")
+        self.assertIn("--dangerously-skip-permissions", self.calls()[-1]["argv"])
+        self.assertEqual(self.moved(wt), {"a.txt": "a\n", "z.txt": "z\n"})
+        self.take(wt, 0o755)
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        self.warned_first(self.fake.bot_comments(pr)[-1], due=False)
+
+    @unittest.skipIf(os.getuid() == 0, "root can list every folder")
+    def test_a_closed_worktree_of_another_users_outlasts_the_clean_up(self):
+        for mode in (0o000, 0o311):
+            with self.subTest(mode=oct(mode)):
+                n, pr, wt = self.held_and_pushed()
+                self.take(wt, mode)
+                self.fake.comment(pr, "/prized go", author="owner")
+                self.poll()
+                self.warned_first(self.fake.bot_comments(pr)[-1])
+                self.fake.pulls[pr]["state"] = "closed"
+                (self.state_dir / ".pruned").unlink(missing_ok=True)
+                said = self.poll()
+                self.warned_first(said)
+                self.assertNotIn("removed the worktree", said)
+                self.warned_first(self.relabel(n))
+                self.now_ours(wt)
+                self.relabel(n)
+                self.assertEqual(self.run_of(n)["status"], "pr")
+                self.assertEqual(self.moved(wt), {"a.txt": "a\n", "z.txt": "z\n"})
+            if "PYTHONPATH" in self.env:  # it failed halfway: let the clean-up in
+                self.now_ours(wt)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_held_change_stays_held_while_the_worktree_is_another_users(self):
+        self.watch()
+        self.plan({"write": {"fix.txt": "1\n"}, "commit": "first"}, {"write": {"more.txt": "2\n"}})
+        n = self.fake.open_issue("a", "b")
+        self.fake.label(n)
+        self.poll()
+        pr, wt = self.run_of(n)["pr"], Path(self.run_of(n)["worktree"])
+        FollowupTest.push_as_someone_else(self, "prized/issue-1")
+        self.fake.comment(pr, "/prized go", author="owner")
+        self.poll()
+        self.take(wt, 0o755)
+        self.fake.comment(pr, "/prized push", author="owner")
+        self.poll()
+        self.warned_first(self.fake.bot_comments(pr)[-1])
+        self.assertEqual(self.run_of(n)["status"], "held")
+        self.now_ours(wt)
+        self.fake.comment(pr, "/prized push", author="owner")
+        self.poll()
+        self.assertIn("Pushed", self.fake.bot_comments(pr)[-1])
+
 
 class UpdateTest(Box):
     """A box whose runs were started by an older version: their state has none of the newer fields."""

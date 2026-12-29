@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "2"  # one more with each change a box should get: the status command compares it with SOURCE's
+VERSION = "3"  # one more with each change a box should get: the status command compares it with SOURCE's
 HOME = Path(os.environ.get("HOME") or str(Path.home()))
 STATE_DIR = Path(os.environ.get("PRIZED_ISSUES_HOME") or str(HOME / ".prized-issues"))
 TOKENS = STATE_DIR / "tokens"  # one fine-grained token per repo, 0600
@@ -386,6 +386,8 @@ def commit_turn(wt: Path, start: str, setup_left: dict[str, str], fallback: str,
 
 
 def tracked_files(wt: Path) -> set[str]:
+    if not (wt / ".git").exists():  # what a broken-off removal left: git can't tell, so nothing passes for tracked
+        return {".git"}
     r = subprocess.run(["git", "-C", str(wt), "ls-files", "-z"], capture_output=True, env=git_env(), timeout=600)
     if r.returncode != 0:
         raise RuntimeError("git ls-files failed")
@@ -413,19 +415,111 @@ def moved_dir(wt: Path) -> Path:
     return wt.parent / f".{wt.name}.moved"
 
 
+def moved_note(wt: Path) -> str:
+    """Where files moved out of this worktree lie, for the comments; "" when there are none."""
+    d = moved_dir(wt)
+    n = sum(len(files) + sum(os.path.islink(os.path.join(at, x)) for x in dirs) for at, dirs, files in os.walk(d))
+    if not n:
+        return ""
+    return (
+        " Files git doesn't track that may be new or changed since the last turn with full permissions were moved out "
+        f"of the worktree to `{tilde(d)}` ({n} file{'s' * (n != 1)} so far): copy back what you need after looking at "
+        "it. That folder is deleted once the pull request is closed, or 14 days after the run last did something if "
+        "there is none or a change is still held."
+    )
+
+
+class NotOurs(Exception):
+    """A folder in the worktree that this user can't change, left by a container run as root, say.
+
+    due: whether the run still has files to move (its "untracked"), which a fresh start by label then keeps.
+    """
+
+    def __init__(self, wt: Path, folder: Path, again: str, due: bool):
+        name = INVISIBLE.sub("", tilde(folder)).encode("utf-8", "replace").decode()
+        name = re.sub(r"[`\x00-\x1f\x7f]", "?", name)
+        path = tilde(wt)
+        path = "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+        clean_up = "the clean-up after a closed pull request (or after 14 days without one)"
+        deleted = f"{clean_up} and a fresh start by label both delete everything in it."
+        if due:
+            deleted = (
+                f"{clean_up} deletes everything in it. A fresh start by label does too, except for files git doesn't "
+                "track that may be new or changed since the last turn with full permissions: it moves those to "
+                f"`{tilde(moved_dir(wt))}` first."
+            )
+        super().__init__(
+            f"the box can't move or delete what is in `{name if len(name) <= 300 else name[:150] + '...' + name[-147:]}`"
+            ". The folder most likely belongs to another user: a container that ran as root can leave one. Copy out what "
+            f"you need from the worktree first: once it is all yours, {deleted} Stop a container that still uses the "
+            "folder, or it may take it back. Then, on the box, "
+            f'run `sudo chown -R "$(id -un)" {path}`, and {again}.'
+        )
+
+
+def not_ours(folder: Path, names: list[str]) -> bool:
+    """Whether this user can't move or delete these entries of a folder. In one like /tmp each user has only his own."""
+    if not names or not folder.exists():  # something left running may be cleaning up
+        return False
+    if not os.access(folder, os.W_OK | os.X_OK):
+        return True
+    st, me = folder.stat(), os.getuid()
+    if st.st_mode & stat.S_ISVTX and me not in (0, st.st_uid):
+        for name in names:
+            with contextlib.suppress(FileNotFoundError):
+                if (folder / name).lstat().st_uid != me:
+                    return True
+    return False
+
+
+def taken(wt: Path) -> bool:
+    """Whether the worktree's own folder is another user's. Git refuses to work in one, even where it may write."""
+    return wt.exists() and wt.stat().st_uid != os.getuid()
+
+
+def unlisted(wt: Path) -> Path | None:
+    """A folder in the worktree that this user can't list, so nobody knows what is in it. His own are opened."""
+    for d, dirs, _ in os.walk(wt):
+        for sub in [Path(d, x) for x in dirs if not os.path.islink(os.path.join(d, x))]:
+            if not os.access(sub, os.R_OK | os.X_OK):
+                with contextlib.suppress(OSError):
+                    sub.chmod(0o700)
+                if sub.exists() and not os.access(sub, os.R_OK | os.X_OK):
+                    return sub
+    return None
+
+
+MOVE_AGAIN = (
+    "comment `/prized <request>` again, which moves these files too, or remove the label and add it back to start fresh"
+)
+
+
 def move_files(wt: Path, files: list[str], to: Path) -> None:
-    """Move files out of the worktree, with the folders that leaves empty; read-only folders (Go's modules) too."""
+    """Move files out of the worktree, with the folders that leaves empty; read-only folders (Go's modules) too.
+
+    Raises NotOurs once the others are moved when some are in a folder of another user's.
+    """
     modes: dict[Path, int] = {}
+    stuck: list[Path] = []
 
     def writable(d: Path) -> None:
         mode = stat.S_IMODE(d.stat().st_mode)
         if mode & 0o700 != 0o700:
-            modes.setdefault(d, mode)
             d.chmod(mode | 0o700)
+            modes.setdefault(d, mode)
 
     try:
         for f in files:
-            writable((wt / f).parent)
+            folder = (wt / f).parent
+            try:
+                writable(folder)
+                if not_ours(folder, [os.path.basename(f)]):  # shutil.move would leave a copy each time
+                    raise PermissionError
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                stuck.append(folder)
+                continue
             (to / f).parent.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(FileNotFoundError):
                 shutil.move(wt / f, to / f)
@@ -434,22 +528,31 @@ def move_files(wt: Path, files: list[str], to: Path) -> None:
         tracked = tracked_files(wt)
         for d in sorted(left, key=lambda d: len(d.parts), reverse=True):
             if str(d.relative_to(wt)) not in tracked and not os.listdir(d):
-                writable(d.parent)
-                d.rmdir()
+                try:
+                    writable(d.parent)
+                    d.rmdir()
+                except PermissionError:
+                    stuck.append(d.parent)
     finally:
         for d, mode in modes.items():
             with contextlib.suppress(FileNotFoundError):
                 d.chmod(mode)
+    if stuck:
+        raise NotOurs(wt, stuck[0], MOVE_AGAIN, due=True)
 
 
 def set_aside(key: str, wt: Path, log: Path) -> tuple[bool, str]:
     """Move untracked files that are new or changed since the edits-only turns began into moved_dir.
 
     Never deletes one: it may be the owner's. Says whether setup has to run again, and what to tell the owner.
+    Raises NotOurs once the others are moved when some can't be, or when a folder can't be looked into.
     """
+    if taken(wt):
+        raise NotOurs(wt, wt, MOVE_AGAIN, due=True)
     before = None  # an older version of this poller kept no list
-    if load_state()["runs"][key].get("untracked") == "listed":
+    if load_state()["runs"][key].get("untracked") == "listed" and (wt / ".git").exists():
         before = json.loads(untracked_list(wt).read_text(encoding="utf-8"))
+    closed = unlisted(wt)
     now_there = untracked_files(wt)
     kept = {f: sig for f, sig in now_there.items() if before and before.get(f) == sig}
     move = sorted(now_there.keys() - kept.keys())
@@ -459,27 +562,32 @@ def set_aside(key: str, wt: Path, log: Path) -> tuple[bool, str]:
         with open(log, "ab") as f:
             f.write(f"== {now()} moving {len(move)} files git doesn't track to {to}\n".encode())
         move_files(wt, move, to)
+    if closed:
+        raise NotOurs(wt, closed, MOVE_AGAIN, due=True)
     # Named whenever the folder is there, so also after a poll that was killed before it could say so.
-    n = sum(
-        len(files) + sum(os.path.islink(os.path.join(d, x)) for x in dirs) for d, dirs, files in os.walk(moved_dir(wt))
-    )
-    note = (
-        f" Files git doesn't track that may be new or changed since the last turn with full permissions are "
-        f"not in this turn. They were moved to `{tilde(moved_dir(wt))}` ({n} file{'s' * (n != 1)} so far): copy back what "
-        "you need after looking at it. That folder goes when this run's worktree does."
-        if n
-        else ""
-    )
-    return kept != before, note
+    return kept != before, moved_note(wt)
 
 
-def remove_worktree(clone: Path, wt: Path) -> None:
-    for d, _, _ in os.walk(wt):  # a read-only folder (Go's modules) can't be emptied
-        with contextlib.suppress(OSError):
-            os.chmod(d, 0o700)
+def remove_worktree(clone: Path, wt: Path, due: bool = False) -> None:
+    """Remove the worktree; moved_dir stays. Raises NotOurs, with nothing deleted, if another user's files are in it.
+
+    Not for root, who can delete them. due is for what NotOurs says.
+    """
+    again = "remove the label from the issue and add it back"
+    if closed := wt if os.getuid() and taken(wt) else unlisted(wt):  # root can delete it all the same
+        raise NotOurs(wt, closed, again, due)
+    with contextlib.suppress(OSError):
+        wt.chmod(0o700)  # a read-only folder (Go's modules) can't be emptied
+    for d, dirs, files in os.walk(wt):
+        for sub in [Path(d, x) for x in dirs if not os.path.islink(os.path.join(d, x))]:
+            with contextlib.suppress(OSError):
+                sub.chmod(0o700)
+        if not_ours(Path(d), dirs + files):
+            raise NotOurs(wt, Path(d), again, due)
     git(clone, "worktree", "remove", "--force", str(wt), check=False)
     shutil.rmtree(wt, ignore_errors=True)
-    shutil.rmtree(moved_dir(wt), ignore_errors=True)
+    for d, _, _ in os.walk(wt, topdown=False):  # the deepest folder left is one that couldn't be emptied
+        raise NotOurs(wt, Path(d), again, due)
     untracked_list(wt).unlink(missing_ok=True)
 
 
@@ -838,7 +946,7 @@ def hold(full: str, key: str, thread: int, head: str, said: str) -> None:
     review = rec.get("outside_from") or since
     then = (
         " Pushing it gives the next turn full permissions on all of these files. Files you add there by hand are moved "
-        f"to `{tilde(moved_dir(wt))}` before that turn."
+        f"to `{tilde(moved_dir(wt))}` before that turn; `/prized drop` and closing the pull request can delete them."
         if rec.get("trusted")
         else ""
     )
@@ -948,12 +1056,13 @@ def push_and_report(full: str, number: int, key: str, head: str, final: str) -> 
     comment(full, number, f"Pull request: {pr.get('html_url')}")
 
 
-def failed(full: str, key: str, thread: int, e: BaseException) -> None:
+def failed(full: str, key: str, thread: int, e: BaseException, status: str = "failed") -> None:
     """Whatever went wrong mid-run is recorded and said on GitHub; the poll goes on."""
-    save_run(key, status="failed", detail=f"{type(e).__name__}: {e}"[:200])
-    comment(
-        full, thread, f"The run on the box failed ({type(e).__name__}: {str(e)[:200]}). Add the label again to retry."
-    )
+    rec = save_run(key, status=status, detail=f"{type(e).__name__}: {e}"[:200])
+    said = f"The run on the box failed ({type(e).__name__}: {str(e)[:200]}). Add the label again to retry."
+    if isinstance(e, NotOurs):
+        said = f"The run on the box stopped: {e}"
+    comment(full, thread, said + (moved_note(Path(rec["worktree"])) if rec.get("worktree") else ""))
 
 
 def start_run(full: str, cfg: dict, number: int, issue: dict, event: dict, trusted: bool, why: str) -> None:
@@ -964,6 +1073,16 @@ def start_run(full: str, cfg: dict, number: int, issue: dict, event: dict, trust
     attempt = int(old.get("attempt", 0)) + 1
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     log = STATE_DIR / "logs" / f"{repo_key(full)}-{number}-{stamp}.log"
+    wt = STATE_DIR / "work" / f"{repo_key(full)}-{number}"
+    if old.get("untracked") and wt.exists():
+        # Files a turn was to move first are moved now, not deleted with the worktree. The old run stays until then.
+        try:
+            set_aside(key, wt, Path(old["log"]))
+            save_run(key, untracked="")
+        except Exception as e:
+            save_run(key, event=event.get("id"))
+            failed(full, key, number, e, old["status"])
+            return
     with state() as st:
         st["runs"][key] = {
             "status": "running",
@@ -977,21 +1096,21 @@ def start_run(full: str, cfg: dict, number: int, issue: dict, event: dict, trust
             "attempt": attempt,
             "title": " ".join(clean_text(issue.get("title"), 200).split()),
             "log": str(log),
+            "worktree": str(wt),
             "at": now(),
         }
     who = WHO.get(agent, agent)
     mode = "" if trusted else f" Edits only ({why}), so the change waits for a member's `/prized push`."
-    comment(full, number, f"{who} is working on this on a Prized box.{mode}")
+    comment(full, number, f"{who} is working on this on a Prized box.{mode}{moved_note(wt)}")
     try:
         clone = ensure_clone(full)
         git(clone, "fetch", "--quiet", "--prune", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
         branch = free_branch(clone, number, attempt)
-        wt = STATE_DIR / "work" / f"{repo_key(full)}-{number}"
         remove_worktree(clone, wt)
         git(clone, "worktree", "prune")
         git(clone, "worktree", "add", "--quiet", "-B", branch, str(wt), origin_sha(clone, base))
         start = git(wt, "rev-parse", "HEAD").strip()
-        save_run(key, branch=branch, worktree=str(wt), base_sha=start)
+        save_run(key, branch=branch, base_sha=start)
         log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         run_setup(full, wt, base, log)
         save_run(key, setup_left=changed_files(wt))
@@ -1013,7 +1132,12 @@ def followup(full: str, key: str, thread: int, author: str, request: str) -> Non
     if status == "held":
         comment(full, thread, "A change is still held: `/prized push` pushes it and `/prized drop` throws it away.")
         return
-    if status in ("refused", "diverged", "dropped") or not rec.get("session") or not (wt / ".git").exists():
+    over = status in ("refused", "diverged", "dropped") or not rec.get("session")
+    if not over and taken(wt):
+        e = NotOurs(wt, wt, "comment `/prized <request>` again", bool(rec.get("untracked")))
+        failed(full, key, thread, e, status)
+        return
+    if over or not (wt / ".git").exists():
         comment(
             full,
             thread,
@@ -1094,6 +1218,9 @@ def push_held(full: str, key: str, thread: int) -> None:
     head = rec.get("held_sha") or ""
     if rec.get("status") != "held" or not head:
         comment(full, thread, "Nothing is held for this issue.")
+        return
+    if taken(wt):  # the change stays held
+        failed(full, key, thread, NotOurs(wt, wt, "comment `/prized push` again", bool(rec.get("untracked"))), "held")
         return
     try:
         if git(wt, "rev-parse", "HEAD").strip() != head:
@@ -1359,8 +1486,10 @@ def prune(st_repos: dict) -> None:
     cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
     for key, rec in list(load_state()["runs"].items()):
         full = key.rpartition("#")[0]
-        wt = rec.get("worktree")
-        if full not in st_repos or not wt or not Path(wt).exists() or rec.get("status") == "running":
+        if full not in st_repos or not rec.get("worktree") or rec.get("status") == "running":
+            continue
+        wt = Path(rec["worktree"])
+        if not wt.exists() and not moved_dir(wt).exists():
             continue
         gone = False
         if rec.get("pr") and rec.get("status") != "held":
@@ -1371,7 +1500,12 @@ def prune(st_repos: dict) -> None:
         else:
             gone = str(rec.get("at", "")) < cutoff
         if gone:
-            remove_worktree(clone_dir(full), Path(wt))
+            try:
+                remove_worktree(clone_dir(full), wt, due=bool(rec.get("untracked")))
+            except NotOurs as e:
+                say(f"{key}: {e}")
+                continue
+            shutil.rmtree(moved_dir(wt), ignore_errors=True)
             git(clone_dir(full), "branch", "-D", rec.get("branch", ""), check=False)
             save_run(
                 key,
@@ -1405,7 +1539,8 @@ def main_poll(args) -> int:
             comment(
                 full,
                 r.get("pr") or int(n),
-                "The run on the box was interrupted. Add the label again (or comment `/prized <request>`) to retry.",
+                "The run on the box was interrupted. Add the label again (or comment `/prized <request>`) to retry."
+                + (moved_note(Path(r["worktree"])) if r.get("worktree") else ""),
             )
     ran = False
     for full in list(load_state()["repos"]):
