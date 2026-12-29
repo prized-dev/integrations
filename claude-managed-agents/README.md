@@ -51,7 +51,7 @@ Run each [Claude Managed Agents](https://platform.claude.com/docs/en/managed-age
 | `KEEP_PAUSED` | `1d` | How long a session's sandbox waits, paused, for its next message before it is deleted (up to `28d`) |
 | `RUN_TIMEOUT` | `2h` | The longest one run may take before its worker is stopped (`90m`, `600s`) |
 | `MAX_RUNTIME` | Prized's default | Each sandbox's run time, which restarts on every resume: `24h` unless set, up to `7d` on a paid plan; 60 minutes in all on the free tier |
-| `PRIZED_TEMPLATE` | `prized-base-v1` | The sandbox's template. `prized-agent-v1` adds Claude Code and Codex |
+| `PRIZED_TEMPLATE` | `prized-base-v1` | The sandbox's template. `prized-agent-v2` adds Claude Code and Codex |
 | `ANT_VERSION`, `ANT_SHA256` | `2.3.0` and its sha256 | The `ant` release installed in the sandbox. Set both to use another: the sha256 of its `linux_amd64.tar.gz` is in the release's `ant_<version>_checksums.txt` |
 
 ## Limits

@@ -46,7 +46,7 @@ API_ORIGIN = "https://api.prized.dev"
 EDGE_ORIGIN = "https://edge.prized.dev"
 API_KEY = "dcp_test_key"
 PRIZED_HOME = "/home/prized"
-TEMPLATES = frozenset({"prized-base-v1", "prized-agent-v1"})
+TEMPLATES = frozenset({"prized-base-v1", "prized-agent-v1", "prized-agent-v2"})
 CREATE_FIELDS = frozenset(
     {
         "template",

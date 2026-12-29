@@ -78,7 +78,7 @@ class PrizedSandboxConfig(BaseModel, frozen=True):
     """Configuration for the ``prized`` sandbox (``sandbox=("prized", PrizedSandboxConfig(...))``)."""
 
     template: str = "prized-base-v1"
-    """``prized-base-v1`` (Ubuntu 24.04 with Python, Node and git) or ``prized-agent-v1``
+    """``prized-base-v1`` (Ubuntu 24.04 with Python, Node and git) or ``prized-agent-v2``
     (adds Claude Code and Codex)."""
 
     vcpu: int | None = None

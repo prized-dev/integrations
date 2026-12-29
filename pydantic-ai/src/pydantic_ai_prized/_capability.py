@@ -57,7 +57,7 @@ class PrizedSandbox(AbstractCapability[AgentDepsT]):
 
     template: str = DEFAULT_TEMPLATE
     """Template a new sandbox starts from: `prized-base-v1` (Ubuntu 24.04, Python 3, Node, git, ripgrep)
-    or `prized-agent-v1` (adds Claude Code and Codex)."""
+    or `prized-agent-v2` (adds Claude Code and Codex)."""
 
     vcpu: int | None = None
     """vCPUs of a new sandbox; the template's default when `None` (2 vCPU at most on the free tier)."""

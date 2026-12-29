@@ -95,7 +95,7 @@ The id is stored as the sandbox's `mastra-id` label (ids over 256 characters as 
 |---|---|---|
 | `id` | generated | Logical id: the sandbox created under it is reused. |
 | `sandboxId` | none | Attach to this sandbox (`sbx_…`). If it no longer exists, falls back to `id`. `sandbox.sandboxId` reads the one in use. |
-| `template` | `prized-base-v1` | `prized-base-v1` (Ubuntu 24.04, git, curl, Python 3, Node.js 22) or `prized-agent-v1` (adds Claude Code and Codex). |
+| `template` | `prized-base-v1` | `prized-base-v1` (Ubuntu 24.04, git, curl, Python 3, Node.js 22) or `prized-agent-v2` (adds Claude Code and Codex). |
 | `resources` | the template's | `{ vcpu, memoryGb, diskGb }` for a new sandbox. |
 | `labels` | none | Up to 31 labels for a new sandbox (`mastra-id` is always added). |
 | `autoPauseMin` | `10` | Idle minutes before a new sandbox pauses itself; `0` never. |

@@ -143,7 +143,7 @@ class PrizedEnvironment(BaseEnvironment):
 
     Args:
       template: Sandbox template. ``prized-base-v1`` (the default: Ubuntu with
-        Node, Python 3.12 and git) or ``prized-agent-v1`` (adds Claude Code and
+        Node, Python 3.12 and git) or ``prized-agent-v2`` (adds Claude Code and
         Codex).
       sandbox_id: An existing sandbox (``sbx_...``) to attach to instead of
         creating one. A paused one resumes on the first command.

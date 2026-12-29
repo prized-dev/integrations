@@ -54,7 +54,7 @@ Create the session yourself and pass it to each run. The runner uses it and leav
 
 ```python
 async with PrizedSandboxClient() as client:
-    session = await client.create(options=PrizedSandboxClientOptions(template="prized-agent-v1"))
+    session = await client.create(options=PrizedSandboxClientOptions(template="prized-agent-v2"))
     try:
         async with session:
             run_config = RunConfig(sandbox=SandboxRunConfig(session=session))
@@ -72,7 +72,7 @@ Leaving `async with session` deletes the sandbox, or pauses it with `pause_on_ex
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `template` | `prized-base-v1` | `prized-agent-v1` adds Claude Code and Codex |
+| `template` | `prized-base-v1` | `prized-agent-v2` adds Claude Code and Codex |
 | `vcpu`, `memory_mb`, `disk_gb` | The template's | The sandbox's shape |
 | `env_vars`, `labels` | None | Set for every command; yours to filter on |
 | `auto_pause_min`, `auto_delete_min`, `max_runtime_min` | Off, off, 1,440 (60 on the free tier) | Automatic pause and delete |

@@ -38,7 +38,7 @@ The sandbox registers Strands' standard `sandbox_shell` and `sandbox_file_editor
 - **Threads.** One `PrizedSandbox` can serve several agents on different threads (sync `agent(...)` calls run on a new event loop each); each loop gets its own connection to the same sandbox.
 - **Gone.** If a sandbox this object created is gone (its run time ended, or it was deleted after pausing), the next call creates a fresh, empty one, logs a warning, and tells the model in that command's output.
 
-Options: `sandbox_id`, `template` (`prized-base-v1`, or `prized-agent-v1` with Claude Code and Codex), `vcpu`, `memory_gb`, `disk_gb`, `env_vars`, `labels`, `working_dir`, `auto_pause_min`, `auto_delete_min`, `max_runtime_min`, `on_close`, `api_key`, `base_url`. With `sandbox_id`, only `working_dir`, `on_close`, `api_key` and `base_url` apply. Code in the sandbox, the model's included, can read `env_vars`: put there only what that code needs.
+Options: `sandbox_id`, `template` (`prized-base-v1`, or `prized-agent-v2` with Claude Code and Codex), `vcpu`, `memory_gb`, `disk_gb`, `env_vars`, `labels`, `working_dir`, `auto_pause_min`, `auto_delete_min`, `max_runtime_min`, `on_close`, `api_key`, `base_url`. With `sandbox_id`, only `working_dir`, `on_close`, `api_key` and `base_url` apply. Code in the sandbox, the model's included, can read `env_vars`: put there only what that code needs.
 
 ## Limits
 

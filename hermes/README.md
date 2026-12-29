@@ -45,7 +45,7 @@ Optional, in `plugins.entries.prized.settings` (also in the Plugins hub). An inv
 | Key | Default | Effect |
 | --- | --- | --- |
 | `scope` | `instance` | `instance` or `session`, above. Use `session` for a gateway that serves several people |
-| `template` | `prized-base-v1` | Template for new sandboxes (`prized-agent-v1` adds Claude Code and Codex) |
+| `template` | `prized-base-v1` | Template for new sandboxes (`prized-agent-v2` adds Claude Code and Codex) |
 | `vcpu` | `2` | 1 to 32 (2 at most on the free tier) |
 | `memory_mb` | `4096` | 1024 to 131072 (4096 at most on the free tier) |
 | `auto_pause_min` | `10` | Pause after this many idle minutes; `0` turns it off |
