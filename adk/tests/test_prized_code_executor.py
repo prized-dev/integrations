@@ -275,6 +275,34 @@ def test_input_files_are_written_and_output_files_returned(sdk):
   assert base64.b64decode(png.content) == b"\x89PNG"
 
 
+def test_output_files_are_ordered_by_name_not_size(sdk):
+  def run(box, cmd, kw):
+    box._write("/home/prized/work/b.txt", b"x" * 100)
+    box._write("/home/prized/work/a.txt", b"x" * 9)
+    return ExecResult("", "", 0)
+
+  sdk.next_run = run
+  result = _run(PrizedCodeExecutor(), "write()")
+
+  assert [f.name for f in result.output_files] == ["a.txt", "b.txt"]
+
+
+def test_output_file_cap_keeps_the_first_names(sdk):
+  def run(box, cmd, kw):
+    # The last two names are the smallest, so a size-string sort keeps them.
+    for i in range(12):
+      size = 9 if i < 10 else 1
+      box._write(f"/home/prized/work/f{i:02d}.txt", b"x" * size)
+    return ExecResult("", "", 0)
+
+  sdk.next_run = run
+  result = _run(PrizedCodeExecutor(), "write()")
+
+  assert [f.name for f in result.output_files] == [
+      f"f{i:02d}.txt" for i in range(10)
+  ]
+
+
 def test_sandbox_errors_become_stderr(sdk):
   def broken(box, cmd, kw):
     raise PrizedError("sandbox_unreachable", status=502)
